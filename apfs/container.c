@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "apfs/apfs.h"
+#include "apfs/platform.h"
 
 int apfs_read_blocks(apfs_nx_t* nx, paddr_t bno, uint64_t count, void* buf) {
 	if(!count)
@@ -295,16 +296,29 @@ int apfs_nx_open(apfs_nx_t** out, io_func* io, uint64_t base, int writable) {
 
 	if(!best) {
 		APFS_ERR("no valid checkpoint found");
-		free(nx);
+			free(nx);
 		return APFS_ECORRUPT;
 	}
 	best = NULL;
 	nx->xid = LE64(nx->sb->nx_o.o_xid);
 
-	ret = apfs_omap_open(&nx->omap, nx, NULL, LE64(nx->sb->nx_omap_oid));
+	{
+		int verbosity = apfs_verbosity;
+		if(!writable && verbosity < 3)
+			apfs_verbosity = -1;
+		ret = apfs_omap_open(&nx->omap, nx, NULL, LE64(nx->sb->nx_omap_oid));
+		apfs_verbosity = verbosity;
+	}
+	if(ret < 0 && !writable && ret != APFS_ENOMEM) {
+		APFS_WARN("the container object map is unreadable; scanning for volumes");
+		nx->omap_lost = 1;
+		ret = APFS_OK;
+	}
+	if(ret < 0 && writable)
+		APFS_ERR("the container object map is unreadable; open the image read-only");
 	if(ret < 0) {
 		free_eph(nx);
-		free(nx->sbraw);
+			free(nx->sbraw);
 		free(nx);
 		return ret;
 	}
@@ -450,9 +464,143 @@ int apfs_nx_close(apfs_nx_t* nx) {
 	apfs_omap_close(&nx->omap);
 	apfs_sm_close(nx);
 	free_eph(nx);
+	free(nx->vsb_cands);
 	free(nx->sbraw);
 	free(nx);
 	return ret;
+}
+
+static int cand_cmp(const void* a, const void* b) {
+	const apfs_vsb_cand_t* x = (const apfs_vsb_cand_t*)a;
+	const apfs_vsb_cand_t* y = (const apfs_vsb_cand_t*)b;
+	if(x->oid != y->oid)
+		return x->oid < y->oid ? -1 : 1;
+	if(x->xid != y->xid)
+		return x->xid > y->xid ? -1 : 1;
+	return x->paddr < y->paddr ? -1 : (x->paddr > y->paddr);
+}
+
+#define SCAN_CACHE_MAGIC 0x43535641 /* 'AVSC' */
+
+/* Scan results are cached per checkpoint; entries are verified on use */
+static char* scan_cache_path(apfs_nx_t* nx) {
+	char name[96];
+	uint64_t key = apfs_get64(nx->sbraw) ^ (LE64(nx->sb->nx_o.o_xid) * 0x9e3779b97f4a7c15ULL) ^ apfs_get64(nx->sb->nx_uuid) ^ nx->base;
+	snprintf(name, sizeof(name), "apfs-tool-vsbscan-%016llx.bin", (unsigned long long)key);
+	return plat_temp_file(name);
+}
+
+static int scan_cache_load(apfs_nx_t* nx) {
+	char* path = scan_cache_path(nx);
+	FILE* f = fopen(path, "rb");
+	uint8_t hdr[16], e[24];
+	uint64_t count, i;
+	free(path);
+	if(!f)
+		return 0;
+	if(fread(hdr, 1, 16, f) != 16 || apfs_get32(hdr) != SCAN_CACHE_MAGIC || apfs_get32(hdr + 4) != 1 ||
+			(count = apfs_get64(hdr + 8)) > (1U << 24)) {
+		fclose(f);
+		return 0;
+	}
+	nx->vsb_cands = (apfs_vsb_cand_t*)apfs_calloc(count ? (size_t)count : 1, sizeof(apfs_vsb_cand_t));
+	for(i = 0; i < count; i++) {
+		if(fread(e, 1, 24, f) != 24) {
+			fclose(f);
+			free(nx->vsb_cands);
+			nx->vsb_cands = NULL;
+			return 0;
+		}
+		nx->vsb_cands[i].oid = apfs_get64(e);
+		nx->vsb_cands[i].xid = apfs_get64(e + 8);
+		nx->vsb_cands[i].paddr = apfs_get64(e + 16);
+	}
+	fclose(f);
+	nx->nvsb_cands = (size_t)count;
+	return 1;
+}
+
+static void scan_cache_save(apfs_nx_t* nx) {
+	char* path = scan_cache_path(nx);
+	FILE* f = fopen(path, "wb");
+	uint8_t hdr[16], e[24];
+	size_t i;
+	int ok;
+	if(!f) {
+		free(path);
+		return;
+	}
+	apfs_put32(hdr, SCAN_CACHE_MAGIC);
+	apfs_put32(hdr + 4, 1);
+	apfs_put64(hdr + 8, nx->nvsb_cands);
+	ok = fwrite(hdr, 1, 16, f) == 16;
+	for(i = 0; i < nx->nvsb_cands && ok; i++) {
+		apfs_put64(e, nx->vsb_cands[i].oid);
+		apfs_put64(e + 8, nx->vsb_cands[i].xid);
+		apfs_put64(e + 16, nx->vsb_cands[i].paddr);
+		ok = fwrite(e, 1, 24, f) == 24;
+	}
+	if(fclose(f) != 0 || !ok)
+		plat_remove(path);
+	free(path);
+}
+
+/* Finds every valid superblock of the container's volumes */
+int apfs_nx_scan_volumes(apfs_nx_t* nx) {
+	uint64_t nblocks = LE64(nx->sb->nx_block_count), bno, step;
+	uint32_t per = (8U << 20) / nx->bs, i;
+	uint8_t* buf;
+	size_t cap = 0;
+	uint64_t next_report = 0;
+
+	if(nx->vsb_scanned)
+		return APFS_OK;
+	if(scan_cache_load(nx)) {
+		APFS_INFO("using the cached volume superblock scan");
+		nx->vsb_scanned = 1;
+		return APFS_OK;
+	}
+	buf = (uint8_t*)apfs_malloc((size_t)per * nx->bs);
+	APFS_WARN("scanning %llu blocks for volume superblocks", (unsigned long long)nblocks);
+	for(bno = 0; bno < nblocks; bno += step) {
+		step = nblocks - bno < per ? nblocks - bno : per;
+		if(!nx->io->read(nx->io, (off_t)(nx->base + bno * nx->bs), (size_t)(step * nx->bs), buf)) {
+			free(buf);
+			APFS_ERR("cannot read block 0x%llx", (unsigned long long)bno);
+			return APFS_EIO;
+		}
+		for(i = 0; i < step; i++) {
+			uint8_t* b = buf + (size_t)i * nx->bs;
+			oid_t oid;
+			int v;
+			if(apfs_get32(b + 32) != APFS_MAGIC || (apfs_get32(b + 24) & OBJECT_TYPE_MASK) != OBJECT_TYPE_FS)
+				continue;
+			oid = apfs_get64(b + 8);
+			for(v = 0; v < NX_MAX_FILE_SYSTEMS; v++)
+				if(nx->sb->nx_fs_oid[v] && LE64(nx->sb->nx_fs_oid[v]) == oid)
+					break;
+			if(v == NX_MAX_FILE_SYSTEMS || !apfs_obj_verify(b, nx->bs))
+				continue;
+			if(nx->nvsb_cands == cap) {
+				cap = cap ? cap * 2 : 64;
+				nx->vsb_cands = (apfs_vsb_cand_t*)apfs_realloc(nx->vsb_cands, cap * sizeof(apfs_vsb_cand_t));
+			}
+			nx->vsb_cands[nx->nvsb_cands].oid = oid;
+			nx->vsb_cands[nx->nvsb_cands].xid = apfs_get64(b + 16);
+			nx->vsb_cands[nx->nvsb_cands].paddr = bno + i;
+			nx->nvsb_cands++;
+		}
+		if(bno + step >= next_report) {
+			APFS_INFO("scanned %llu%%", (unsigned long long)((bno + step) * 100 / nblocks));
+			next_report = bno + step + nblocks / 20;
+		}
+	}
+	free(buf);
+	if(nx->nvsb_cands)
+		qsort(nx->vsb_cands, nx->nvsb_cands, sizeof(apfs_vsb_cand_t), cand_cmp);
+	nx->vsb_scanned = 1;
+	scan_cache_save(nx);
+	return APFS_OK;
 }
 
 int apfs_dev_size_blocks(apfs_nx_t* nx, uint64_t* blocks) {

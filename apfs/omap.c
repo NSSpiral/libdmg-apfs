@@ -81,6 +81,8 @@ int apfs_omap_lookup(apfs_omap_t* om, oid_t oid, xid_t max_xid, paddr_t* paddr, 
 	apfs_kv_t kv;
 	int ret;
 
+	if(!om->loaded)
+		return APFS_ECORRUPT;
 	apfs_put64(key, oid);
 	apfs_put64(key + 8, max_xid ? max_xid : ~0ULL);
 	ret = apfs_bt_lookup_le(&om->tree, key, sizeof(key), &kv);
@@ -225,6 +227,8 @@ int apfs_omap_list(apfs_omap_t* om, apfs_omap_rec_t** out, size_t* count) {
 	apfs_kv_t kv;
 	int ret;
 
+	if(!om->loaded)
+		return APFS_ECORRUPT;
 	ret = apfs_bt_iter_seek(&it, &om->tree, NULL, 0);
 	while(ret == APFS_OK && it.valid) {
 		apfs_bt_iter_get(&it, &kv);

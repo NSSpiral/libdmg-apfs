@@ -54,6 +54,8 @@ int plat_exists(const char* path);
 int plat_remove(const char* path);
 int plat_same_file(const char* a, const char* b);
 char* plat_temp_path(const char* hint);
+/* A fixed name in the temporary directory */
+char* plat_temp_file(const char* name);
 int plat_sparse_file(FILE* f, uint64_t size);
 /* On macOS, discard zero blocks that short-file write clustering may have
  * allocated despite the file having been created sparse. */

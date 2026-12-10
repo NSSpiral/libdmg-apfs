@@ -83,7 +83,12 @@ static int vol_open_trees(apfs_vol_t* vol, apfs_omap_t* omap, oid_t root_tree, o
 			OBJECT_TYPE_FSTREE, root_tree, apfs_cmp_fs);
 	vol->fs.read_xid = read_xid;
 	ret = apfs_bt_load(&vol->fs);
-	if(ret < 0) {
+	if(ret < 0 && !(LE64(vsb->apfs_fs_flags) & APFS_FS_UNENCRYPTED) && ret != APFS_ENOMEM) {
+		apfs_bt_close(&vol->fs);
+		vol->fs.root = root_tree;
+		vol->locked = 1;
+		vol->readonly = 1;
+	} else if(ret < 0) {
 		APFS_ERR("cannot load the file-system tree of volume %d", vol->index);
 		return ret;
 	}
@@ -124,10 +129,78 @@ static void vol_free(apfs_vol_t* vol) {
 }
 
 
+static void vol_unload(apfs_vol_t* vol) {
+	if(vol->fs.htab || vol->fs.loaded)
+		apfs_bt_close(&vol->fs);
+	apfs_bt_close(&vol->extref);
+	apfs_bt_close(&vol->snapmeta);
+	apfs_bt_close(&vol->fext);
+	apfs_omap_close(&vol->omap);
+	memset(&vol->fs, 0, sizeof(vol->fs));
+	memset(&vol->extref, 0, sizeof(vol->extref));
+	memset(&vol->snapmeta, 0, sizeof(vol->snapmeta));
+	memset(&vol->fext, 0, sizeof(vol->fext));
+}
+
+/* Mounts the volume whose superblock is at vol->paddr */
+static int vol_load(apfs_vol_t* vol, int quiet) {
+	apfs_nx_t* nx = vol->nx;
+	uint32_t type;
+	int ret;
+
+	ret = apfs_read_obj(nx, vol->paddr, vol->raw, &type, NULL, NULL, NULL);
+	if(ret < 0 || (type & OBJECT_TYPE_MASK) != OBJECT_TYPE_FS || LE32(vol->sb->apfs_magic) != APFS_MAGIC) {
+		if(!quiet)
+			APFS_ERR("block 0x%llx is not a volume superblock", (unsigned long long)vol->paddr);
+		return ret < 0 ? ret : APFS_ECORRUPT;
+	}
+	vol_set_flags(vol);
+	ret = apfs_omap_open(&vol->omap, nx, vol, LE64(vol->sb->apfs_omap_oid));
+	if(ret < 0)
+		return ret;
+	ret = vol_open_trees(vol, &vol->omap, LE64(vol->sb->apfs_root_tree_oid), LE64(vol->sb->apfs_extentref_tree_oid),
+			LE64(vol->sb->apfs_snap_meta_tree_oid), 0);
+	if(ret < 0)
+		vol_unload(vol);
+	return ret;
+}
+
+/* Uses the newest scanned superblock whose trees load */
+static int vol_load_scanned(apfs_vol_t* vol) {
+	apfs_nx_t* nx = vol->nx;
+	size_t i;
+	int ret = apfs_nx_scan_volumes(nx), tried = 0;
+
+	if(ret < 0)
+		return ret;
+	for(i = 0; i < nx->nvsb_cands; i++) {
+		apfs_vsb_cand_t* c = &nx->vsb_cands[i];
+		int verbosity = apfs_verbosity;
+		if(c->oid != vol->oid)
+			continue;
+		vol->paddr = c->paddr;
+		vol->xid = c->xid;
+		vol->locked = 0;
+		tried++;
+		if(verbosity < 3)
+			apfs_verbosity = -1;
+		ret = vol_load(vol, 1);
+		apfs_verbosity = verbosity;
+		if(ret == APFS_OK) {
+			APFS_WARN("volume %d: using the superblock at block 0x%llx (xid %llu)%s", vol->index,
+					(unsigned long long)c->paddr, (unsigned long long)c->xid, tried > 1 ? ", newer ones are damaged" : "");
+			return APFS_OK;
+		}
+	}
+	APFS_ERR("volume %d (oid 0x%llx): no usable superblock found%s", vol->index, (unsigned long long)vol->oid,
+			tried ? "" : " on disk");
+	return APFS_ECORRUPT;
+}
+
 int apfs_vol_open(apfs_nx_t* nx, int index, apfs_vol_t** out) {
 	apfs_vol_t* vol;
 	oid_t oid;
-	uint32_t type, vflags;
+	uint32_t vflags;
 	int ret;
 
 	if(index < 0 || index >= NX_MAX_FILE_SYSTEMS)
@@ -148,37 +221,27 @@ int apfs_vol_open(apfs_nx_t* nx, int index, apfs_vol_t** out) {
 	vol->sb = (apfs_superblock_t*)vol->raw;
 	vol->readonly = !nx->writable;
 
-	ret = apfs_omap_lookup(&nx->omap, oid, 0, &vol->paddr, &vol->xid, &vflags);
+	if(nx->omap_lost) {
+		ret = vol_load_scanned(vol);
+	} else {
+		ret = apfs_omap_lookup(&nx->omap, oid, 0, &vol->paddr, &vol->xid, &vflags);
+		if(ret < 0) {
+			APFS_ERR("volume %d (oid 0x%llx) is missing from the container object map", index, (unsigned long long)oid);
+			if(ret == APFS_ENOENT)
+				ret = APFS_ECORRUPT;
+		} else {
+			ret = vol_load(vol, 0);
+		}
+	}
 	if(ret < 0) {
-		APFS_ERR("volume %d (oid 0x%llx) is missing from the container object map", index, (unsigned long long)oid);
 		free(vol->raw);
 		free(vol);
-		return ret == APFS_ENOENT ? APFS_ECORRUPT : ret;
+		return ret;
 	}
-	ret = apfs_read_obj(nx, vol->paddr, vol->raw, &type, NULL, NULL, NULL);
-	if(ret < 0 || (type & OBJECT_TYPE_MASK) != OBJECT_TYPE_FS || LE32(vol->sb->apfs_magic) != APFS_MAGIC) {
-		APFS_ERR("block 0x%llx is not a volume superblock", (unsigned long long)vol->paddr);
-		free(vol->raw);
-		free(vol);
-		return ret < 0 ? ret : APFS_ECORRUPT;
-	}
-	vol_set_flags(vol);
-
-	if(!(LE64(vol->sb->apfs_fs_flags) & APFS_FS_UNENCRYPTED))
+	if(vol->locked)
+		APFS_WARN("volume %d is encrypted; its files cannot be read", index);
+	else if(!(LE64(vol->sb->apfs_fs_flags) & APFS_FS_UNENCRYPTED))
 		APFS_WARN("volume %d is encrypted; file contents cannot be read", index);
-
-	ret = apfs_omap_open(&vol->omap, nx, vol, LE64(vol->sb->apfs_omap_oid));
-	if(ret < 0) {
-		free(vol->raw);
-		free(vol);
-		return ret;
-	}
-	ret = vol_open_trees(vol, &vol->omap, LE64(vol->sb->apfs_root_tree_oid), LE64(vol->sb->apfs_extentref_tree_oid),
-			LE64(vol->sb->apfs_snap_meta_tree_oid), 0);
-	if(ret < 0) {
-		vol_free(vol);
-		return ret;
-	}
 
 	nx->vols[index] = vol;
 	*out = vol;

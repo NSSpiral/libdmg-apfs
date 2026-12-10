@@ -522,11 +522,8 @@ int plat_write_sparse(FILE* f, uint64_t off, const void* data, size_t len) {
 	}
 }
 
-char* plat_temp_path(const char* hint) {
+char* plat_temp_file(const char* name) {
 	const char* dir = getenv("TMPDIR");
-	char name[128];
-	static unsigned counter = 0;
-	uint8_t r[16];
 #ifdef _WIN32
 	char tmp[MAX_PATH + 1];
 	if(!dir) {
@@ -537,7 +534,14 @@ char* plat_temp_path(const char* hint) {
 	if(!dir)
 		dir = "/tmp";
 #endif
+	return plat_join(dir, name);
+}
+
+char* plat_temp_path(const char* hint) {
+	char name[128];
+	static unsigned counter = 0;
+	uint8_t r[16];
 	apfs_uuid_generate(r);
 	snprintf(name, sizeof(name), "apfs-tool-%02x%02x%02x%02x-%u-%s", r[0], r[1], r[2], r[3], counter++, hint ? hint : "tmp");
-	return plat_join(dir, name);
+	return plat_temp_file(name);
 }

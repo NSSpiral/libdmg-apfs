@@ -103,6 +103,8 @@ void apfs_dump_container(apfs_nx_t* nx, FILE* f) {
 	int v;
 
 	fprintf(f, "Container superblock (checkpoint xid %llu)\n", (unsigned long long)nx->xid);
+	if(nx->omap_lost)
+		fprintf(f, "  object map lost:     yes\n");
 	fprintf(f, "  block size:          %u\n", LE32(sb->nx_block_size));
 	fprintf(f, "  block count:         %llu (%llu bytes)\n", (unsigned long long)LE64(sb->nx_block_count),
 		(unsigned long long)LE64(sb->nx_block_count) * LE32(sb->nx_block_size));

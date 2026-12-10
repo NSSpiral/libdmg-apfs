@@ -1247,6 +1247,12 @@ int main(int argc, char* argv[]) {
 		return 1;
 	}
 
+	if(c.vol && c.vol->locked && cmd->needs_volume) {
+		fprintf(stderr, "error: volume %d is encrypted and its files cannot be read\n", c.vol->index);
+		apfs_image_close(c.img, 0);
+		return 1;
+	}
+
 	ret = cmd->fn(&c, argc - i, argv + i);
 	if(snapname && c.vol)
 		apfs_vol_close(c.vol);

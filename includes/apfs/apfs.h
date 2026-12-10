@@ -351,6 +351,12 @@ typedef struct {
 	uint8_t* data;
 } apfs_eph_t;
 
+typedef struct {
+	oid_t oid;
+	xid_t xid;
+	paddr_t paddr;
+} apfs_vsb_cand_t;
+
 typedef struct apfs_nx {
 	io_func* io;
 	uint64_t base;                /* byte offset of the container within io */
@@ -367,6 +373,10 @@ typedef struct apfs_nx {
 	struct apfs_vol* vols[NX_MAX_FILE_SYSTEMS];
 	int dirty;
 	uint64_t blocks_written;
+	int omap_lost;                /* container object map unreadable */
+	apfs_vsb_cand_t* vsb_cands;   /* volume superblocks found by scanning, newest first */
+	size_t nvsb_cands;
+	int vsb_scanned;
 } apfs_nx_t;
 
 int apfs_nx_open(apfs_nx_t** out, io_func* io, uint64_t base, int writable);
@@ -381,6 +391,7 @@ int apfs_write_blocks(apfs_nx_t* nx, paddr_t bno, uint64_t count, const void* bu
 int apfs_read_obj(apfs_nx_t* nx, paddr_t bno, void* buf, uint32_t* type, uint32_t* subtype, oid_t* oid, xid_t* xid);
 int apfs_write_obj(apfs_nx_t* nx, paddr_t bno, void* buf);
 int apfs_dev_size_blocks(apfs_nx_t* nx, uint64_t* blocks);
+int apfs_nx_scan_volumes(apfs_nx_t* nx);
 
 /* Volumes (volume.c) */
 
@@ -402,6 +413,7 @@ typedef struct apfs_vol {
 	int sibling_maps;             /* write the APFS_TYPE_SIBLING_MAP index */
 	int sealed;
 	int readonly;
+	int locked;                   /* encrypted: the file-system tree cannot be read */
 	xid_t snap_xid;               /* nonzero when mounted from a snapshot */
 	char* snap_name;
 	int dirty;

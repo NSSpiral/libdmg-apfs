@@ -22,6 +22,10 @@ rm -rf "$WORK"
 mkdir -p "$WORK" || exit 2
 cd "$WORK" || exit 2
 WORK=$(pwd)
+# caches the tool keeps in the temporary directory stay with the test images
+mkdir -p "$WORK/tmp" || exit 2
+TMPDIR=$WORK/tmp
+export TMPDIR
 
 PASS=0
 FAIL=0
@@ -533,6 +537,17 @@ if [ "${APFS_TEST_NATIVE:-1}" != 0 ] && command -v hdiutil >/dev/null 2>&1 && co
 	t "the specification matches macOS mtree on the mounted image" mt_compare
 	t "aa unpacks the IPSW form to the same specification" mt_aa
 fi
+
+echo "# torn images"
+t "create an image to tear" A torn.raw create 64m -n Torn
+t "add a file" A torn.raw add src/hello.txt /hello.txt
+omap=$("$TOOL" torn.raw info 2>/dev/null | sed -n 's/.*spaceman\/omap\/reaper: [^/]*\/ *\(0x[0-9a-f]*\).*/\1/p')
+t "zero its container object map" dd if=/dev/zero of=torn.raw bs=4096 seek=$((omap)) count=1 conv=notrunc
+t "a torn image still reads" same torn.raw /hello.txt src/hello.txt
+t "info reports the lost object map" has "object map lost" torn.raw info
+t "volumes lists the recovered volume" has Torn torn.raw volumes
+f "a torn image cannot be written" A torn.raw mkdir /x
+rm -f torn.raw
 
 echo "# errors"
 f "a missing image fails" A missing.raw ls /
