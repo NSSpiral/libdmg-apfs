@@ -158,6 +158,12 @@ static int load_config(plan_context *p, const char *path) {
     if (!memchr(p->name, 0, sizeof(p->name)))
         goto bad;
     p->mkfs.block_size = (uint32_t)bs;
+    if (json_object_object_get_ex(doc, "apfs_version", &v)) {
+        uint64_t version;
+        if (getnum(doc, "apfs_version", &version) || (version != 1 && version != 2))
+            goto bad;
+        p->mkfs.version = (int)version;
+    }
     p->volume.name = p->name;
     p->volume.role = (uint16_t)role;
     p->volume.case_sensitive = !(flags & APFS_INCOMPAT_CASE_INSENSITIVE);

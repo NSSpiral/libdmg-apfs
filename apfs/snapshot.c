@@ -170,6 +170,13 @@ static int new_extref_tree(apfs_vol_t* vol) {
 	return apfs_bt_create(&vol->extref, BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL | BTREE_KV_NONALIGNED, 0, 0);
 }
 
+static int v1_unsupported(apfs_vol_t* vol) {
+	if(vol->nx->version != 1)
+		return 0;
+	APFS_ERR("snapshots of version 1 volumes are not supported");
+	return 1;
+}
+
 int apfs_snapshot_create(apfs_vol_t* vol, const char* name) {
 	apfs_nx_t* nx = vol->nx;
 	apfs_superblock_t* copy;
@@ -181,6 +188,9 @@ int apfs_snapshot_create(apfs_vol_t* vol, const char* name) {
 	xid_t xid;
 	uint64_t now = apfs_time_now();
 	int ret;
+
+	if(v1_unsupported(vol))
+		return APFS_EUNSUPP;
 
 	ret = check_name(name);
 	if(ret < 0)
@@ -283,6 +293,9 @@ int apfs_snapshot_rename(apfs_vol_t* vol, const char* oldname, const char* newna
 	uint8_t key[10 + SNAP_NAME_MAX + 1], val[8], fixed[48];
 	xid_t xid, other;
 	int ret;
+
+	if(v1_unsupported(vol))
+		return APFS_EUNSUPP;
 
 	ret = check_name(newname);
 	if(ret < 0)
@@ -545,6 +558,9 @@ int apfs_snapshot_delete(apfs_vol_t* vol, const char* name) {
 	size_t count, i;
 	xid_t xid, prev, next;
 	int ret;
+
+	if(v1_unsupported(vol))
+		return APFS_EUNSUPP;
 
 	ret = find_snapshot(vol, name, &xid);
 	if(ret < 0)

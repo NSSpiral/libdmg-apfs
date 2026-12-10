@@ -1113,6 +1113,14 @@ static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, uint8_t
 
 	progress(&c, "Checking the container (transaction %llu)", (unsigned long long)nx->xid);
 	mark(&c, 0, 1, "container superblock", 0);
+	if(nx->version == 1) {
+		uint8_t* b0 = (uint8_t*)apfs_malloc(nx->bs);
+		const nx_superblock_t* s0 = (const nx_superblock_t*)b0;
+		if(apfs_read_blocks(nx, 0, 1, b0) == APFS_OK && (s0->nx_xp_desc_index || s0->nx_xp_desc_len ||
+				s0->nx_xp_data_index || s0->nx_xp_data_len))
+			problem(&c, "the version 1 superblock copy in block zero names a checkpoint");
+		free(b0);
+	}
 	if((LE32(sb->nx_xp_desc_blocks) | LE32(sb->nx_xp_data_blocks)) & 0x80000000U)
 		problem(&c, "checkpoint areas that are not contiguous are not supported");
 	else {

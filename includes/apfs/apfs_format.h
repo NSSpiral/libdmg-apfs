@@ -1050,6 +1050,81 @@ enum {
 
 #define DECMPFS_BLOCK_SIZE 0x10000
 
+/* Version 1 layouts that differ from version 2 */
+
+/* File-system keys: object identifier, then a type byte and a kind byte */
+#define APFS_V1_KEY_HDR_SIZE 10
+
+/* Inode values: the extended fields start at 0x68 instead of 0x5c */
+#define APFS_V1_INODE_FIXED_SIZE 0x68
+#define APFS_V1_INODE_NLINK 0x30
+#define APFS_V1_INODE_INTERNAL_FLAGS 0x38
+#define APFS_V1_INODE_PROT_CLASS 0x40
+#define APFS_V1_INODE_WRITE_GEN 0x44
+#define APFS_V1_INODE_BSD_FLAGS 0x48
+#define APFS_V1_INODE_UID 0x50
+#define APFS_V1_INODE_GID 0x54
+#define APFS_V1_INODE_MODE 0x58
+#define APFS_V1_INODE_PAD1 0x5a
+#define APFS_V1_INODE_UNCOMPRESSED_SIZE 0x60
+
+/* Extended attribute values: 32-bit flags, then the 16-bit length */
+#define APFS_V1_XATTR_HDR_SIZE 6
+
+/* Volume superblocks lack version 2's reserve count and end before the role */
+#define APFS_V1_VSB_SHIFT_START 0x48
+#define APFS_V1_VSB_SHIFT 8
+#define APFS_V1_VSB_END 0x3bc
+
+#define APFS_V1_NX_TEST_TYPE 0x80
+#define APFS_V1_NX_MAX_FILE_SYSTEMS 6
+
+#define APFS_V1_FSTREE_FLAGS BTREE_ALLOW_GHOSTS
+#define APFS_V1_EXTREF_FLAGS (BTREE_ALLOW_GHOSTS | BTREE_PHYSICAL)
+#define APFS_V1_SNAPMETA_FLAGS BTREE_PHYSICAL
+#define APFS_V1_OMAP_TREE_FLAGS BTREE_PHYSICAL
+
+/* Space manager */
+typedef struct {
+	uint64_t count;
+	oid_t tree_oid;
+	xid_t oldest_xid;
+} apfs_v1_free_queue_t;
+
+typedef struct {
+	obj_phys_t sm_o;                          /* 0x000 */
+	uint32_t sm_unknown_20;                   /* 0x020 */
+	uint32_t sm_block_size;                   /* 0x024 */
+	uint64_t sm_block_count;                  /* 0x028 */
+	uint64_t sm_chunk_count;                  /* 0x030 */
+	uint32_t sm_cib_count;                    /* 0x038 */
+	uint32_t sm_cab_count;                    /* 0x03c */
+	uint32_t sm_blocks_per_chunk;             /* 0x040 */
+	uint32_t sm_chunks_per_cib;               /* 0x044 */
+	uint32_t sm_cibs_per_cab;                 /* 0x048 */
+	uint32_t sm_ip_bm_tx_multiplier;          /* 0x04c */
+	uint64_t sm_ip_block_count;               /* 0x050 */
+	uint32_t sm_ip_bm_size_in_blocks;         /* 0x058 */
+	uint32_t sm_ip_bm_block_count;            /* 0x05c */
+	paddr_t sm_ip_bm_base;                    /* 0x060 */
+	paddr_t sm_ip_base;                       /* 0x068 */
+	uint64_t sm_fs_reserve_block_count;       /* 0x070 */
+	uint64_t sm_fs_reserve_alloc_count;       /* 0x078 */
+	uint64_t sm_free_count;                   /* 0x080 */
+	apfs_v1_free_queue_t sm_fq[2];            /* 0x088 */
+	uint16_t sm_unknown_b8;                   /* 0x0b8 */
+	uint16_t sm_unknown_ba;                   /* 0x0ba */
+	uint16_t sm_ip_bm_free_head;              /* 0x0bc */
+	uint16_t sm_ip_bm_free_tail;              /* 0x0be */
+	xid_t sm_ip_bm_xid;                       /* 0x0c0 */
+	uint16_t sm_ip_bm_index;                  /* 0x0c8 */
+	uint16_t sm_pad[3];                       /* 0x0ca */
+	uint16_t sm_ip_bm_free_next[16];          /* 0x0d0 */
+	paddr_t sm_addr[];                        /* 0x0f0: CIB (or CAB) addresses */
+} apfs_v1_spaceman_phys_t;
+
+#define APFS_V1_SM_IP_BM_RING 16
+
 /* Partition type UUID for APFS in GPT (7C3457EF-0000-11AA-AA11-00306543ECAC) */
 #define APFS_GPT_PARTITION_UUID "7C3457EF-0000-11AA-AA11-00306543ECAC"
 
@@ -1070,5 +1145,6 @@ APFS_LAYOUT(chunk_info_t, 32);
 APFS_LAYOUT(checkpoint_mapping_t, 40);
 APFS_LAYOUT(integrity_meta_phys_t, 128);
 APFS_LAYOUT(j_snap_metadata_val_t, 50);
+APFS_LAYOUT(apfs_v1_spaceman_phys_t, 0xf0);
 
 #endif

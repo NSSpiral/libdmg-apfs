@@ -191,6 +191,10 @@ when exported with `raw`, copied with `-o` or written by `dmg extract`: a new
 100 GB image takes about 150 KB of disk.
 `create` refuses existing output paths. Fresh formatting needs no donor image.
 
+### APFS versions
+
+`create -a 1` makes a version 1 container instead of the default version 2. Version 1 images work with every command, except that their volumes are always case-sensitive and have no snapshots, role or block reserve.
+
 ### The dmg tool
 
 `dmg` converts between UDIF and raw images, like libdmg-hfsplus' tool of the

@@ -733,6 +733,8 @@ static void step(apfs_vol_t* vol, mnode_t* root, int sparse_ok) {
 	}
 }
 
+static int mkfs_version = 2;
+
 static apfs_image_t* make_image(const char* path, uint64_t size, int case_sensitive) {
 	apfs_mkfs_params_t mp;
 	apfs_vol_params_t vp;
@@ -749,6 +751,7 @@ static apfs_image_t* make_image(const char* path, uint64_t size, int case_sensit
 	mp.size = size;
 	mp.nvols = 1;
 	mp.vols = &vp;
+	mp.version = mkfs_version;
 	io = apfs_rawfile_create(path, size);
 	if(!io)
 		return NULL;
@@ -759,6 +762,58 @@ static apfs_image_t* make_image(const char* path, uint64_t size, int case_sensit
 		ret = apfs_image_open(path, 1, &img);
 	CHECK(ret == APFS_OK);
 	return ret == APFS_OK ? img : NULL;
+}
+
+/* Real version 1 records survive a decode and encode unchanged */
+static const struct {
+	uint32_t subtype;
+	const char* key;
+	const char* val;
+} v1_records[] = {
+	{ 14, "19000000000000000301",
+		"18000000000000001900000000000000006c9814761e6114006c9814761e611400428bc1fa3063140026b6e67b1e611401000000000000000000000000000000000000000100000000000000000000000000000000000000a481000000000000000000000000000002004000040212000820280074636d425f73796d626f6c732e6c69737400000000000000ab030000000000000010000000000000000000000000000000000000000000000000000000000000" },
+	{ 14, "2d0000000000000004011700636f6d2e6170706c652e5265736f75726365466f726b00",
+		"0100000030002d000000010000002bbc00000000000000c0000000000000000000000000000000000000000000000000000000000000" },
+	{ 14, "270000000000000004011200636f6d2e6170706c652e6465636d70667300",
+		"02000000f60066706d63030000000f01000000000000785e4b2ac8c92c2e3130b8cac8c4ccc2cac6cec5cb1d1e50949f5e94981b2f20e0955a529c980be417a4169564a616c7f826266704a716956526a716478416a716f925e6a686fa2426a5e6c40bf8eb07571697a4e6eafb642615251655ea071465962596a4ba010d4b2dcf2fca2ed6774c4f2f4a4d078ab964269764e6e70155e9a5c1a4f5834b0b0af28b4af41353521233732a2f7270c6c15c90995f94595229fc1f0c6e7cb8c8cd132f20939c9fab9758509093aa97083337450faa99332c373f2933279543585acfdac56bcefc75db77ddbcc500068c8c109a818f01153c040061f55db1" },
+	{ 14, "da670000000000000501db67000000000000",
+		"f70b0000000000000600706772657000" },
+	{ 14, "19000000000000000601",
+		"01000000" },
+	{ 14, "190000000000000008010000000000000000",
+		"001000000000000000800100000000000000000000000000" },
+	{ 14, "010000000000000009010c00707269766174652d64697200",
+		"030000000000000050c1827bb53163140400" },
+	{ 14, "6e000000000000000901060063686f776e00",
+		"9c700000000000000096fbfa6a31631408000100080001020800ad70000000000000" },
+	{ 15, "ee000000000000000201",
+		"0100000000000000fa9700000100000001000000" },
+};
+
+static void test_v1_records(void) {
+	static uint8_t k[512], v[4096], dk[512], dv[4096], ek[512], ev[4096];
+	apfs_btree_t bt;
+	size_t i;
+
+	memset(&bt, 0, sizeof(bt));
+	bt.v1 = 1;
+	for(i = 0; i < sizeof(v1_records) / sizeof(v1_records[0]); i++) {
+		uint16_t kl = (uint16_t)unhex(v1_records[i].key, k), vl = (uint16_t)unhex(v1_records[i].val, v);
+		uint16_t dkl, dvl, ekl, evl;
+		bt.subtype = v1_records[i].subtype;
+		CHECK(apfs_v1_rec_decode(&bt, 1, k, kl, v, vl, dk, &dkl, dv, &dvl) == APFS_OK);
+		CHECK(dkl == kl - 2 && (apfs_get64(dk) >> OBJ_TYPE_SHIFT) == k[8]);
+		CHECK(apfs_v1_rec_encode(&bt, 1, dk, dkl, dv, dvl, ek, &ekl, ev, &evl) == APFS_OK);
+		CHECK(ekl == kl && evl == vl && !memcmp(ek, k, kl) && !memcmp(ev, v, vl));
+		CHECK(apfs_v1_rec_disk_size(&bt, dk, dkl, dvl, 1) == ((kl + 7U) & ~7U) + ((vl + 7U) & ~7U));
+		if(bt.subtype == OBJECT_TYPE_FSTREE && k[8] == APFS_TYPE_INODE) {
+			apfs_inode_t ino;
+			CHECK(apfs_inode_parse(apfs_get64(k), dv, dvl, &ino) == APFS_OK);
+			CHECK(ino.mode == apfs_get16(v + APFS_V1_INODE_MODE) && ino.nlink == apfs_get32(v + APFS_V1_INODE_NLINK));
+			CHECK(apfs_inode_name(&ino) != NULL);
+			apfs_inode_release(&ino);
+		}
+	}
 }
 
 /* A new container over an old image: mkfs skips blocks that are zero
@@ -915,7 +970,7 @@ static void check_image(apfs_image_t* img, mnode_t* root, const char* what) {
 		compare(vol, root, what);
 }
 
-static void workload(const char* dir, int case_sensitive, uint64_t seed, int rounds) {
+static void workload(const char* dir, int case_sensitive, uint64_t seed, int rounds, int version) {
 	char path[1024], what[64];
 	apfs_image_t* img;
 	apfs_vol_t* vol;
@@ -923,10 +978,12 @@ static void workload(const char* dir, int case_sensitive, uint64_t seed, int rou
 	mnode_t* snap_model = NULL;
 	int r, i;
 
-	snprintf(path, sizeof(path), "%s/unit-%s.raw", dir, case_sensitive ? "cs" : "ci");
-	printf("workload on a case-%s volume\n", case_sensitive ? "sensitive" : "insensitive");
+	snprintf(path, sizeof(path), "%s/unit-%s-v%d.raw", dir, case_sensitive ? "cs" : "ci", version);
+	printf("workload on a case-%s version %d volume\n", case_sensitive ? "sensitive" : "insensitive", version);
 	rng_state = seed;
+	mkfs_version = version;
 	img = make_image(path, 96ULL << 20, case_sensitive);
+	mkfs_version = 2;
 	if(!img)
 		return;
 	CHECK(apfs_vol_open(img->nx, 0, &vol) == APFS_OK);
@@ -937,7 +994,7 @@ static void workload(const char* dir, int case_sensitive, uint64_t seed, int rou
 		snprintf(what, sizeof(what), "round %d", r);
 		check_image(img, root, what);
 
-		if(case_sensitive && r == rounds / 3) {
+		if(case_sensitive && version == 2 && r == rounds / 3) {
 			CHECK(apfs_snapshot_create(vol, "unit-snap") == APFS_OK);
 			snap_model = model_copy(root);
 		}
@@ -1771,8 +1828,10 @@ int main(int argc, char** argv) {
 	test_compressed_digest(dir);
 	test_case_insensitive(dir);
 	test_many_files(dir);
-	workload(dir, 1, 0x1234567ULL, 30);
-	workload(dir, 0, 0x89abcdefULL, 16);
+	test_v1_records();
+	workload(dir, 1, 0x1234567ULL, 30, 2);
+	workload(dir, 0, 0x89abcdefULL, 16, 2);
+	workload(dir, 1, 0xfeedfaceULL, 30, 1);
 	if(failures) {
 		printf("unit tests: %d failure%s\n", failures, failures == 1 ? "" : "s");
 		return 1;

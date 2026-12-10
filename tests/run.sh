@@ -538,8 +538,59 @@ if [ "${APFS_TEST_NATIVE:-1}" != 0 ] && command -v hdiutil >/dev/null 2>&1 && co
 	t "aa unpacks the IPSW form to the same specification" mt_aa
 fi
 
+echo "# APFS version 1"
+t "create a version 1 image" A v1.raw create 64m -a 1 -n Old
+t "it verifies" verify v1.raw
+t "info shows format version 1" has "format version:      1" v1.raw info
+t "a version 2 image shows version 2" has "format version:      2" img.raw info
+t "volumes lists the version 1 volume" has Old v1.raw volumes
+t "make a directory in a version 1 volume" A v1.raw mkdir /src
+t "addall into it" A v1.raw addall src /src
+t "the version 1 image verifies after addall" verify v1.raw
+t "a file reads back" same v1.raw /src/sub/r300k.bin src/sub/r300k.bin
+t "so does a non-ASCII name" same v1.raw "/src/caf$(printf '\303\251').txt" "src/caf$(printf '\303\251').txt"
+t "add a compressed file" A v1.raw add -c lzfse src/sub/deeper/text.txt /text.lzfse
+t "the compressed file reads back" same v1.raw /text.lzfse src/sub/deeper/text.txt
+t "set an extended attribute" A v1.raw setattr /src/hello.txt user.v1 value
+t "listattr shows it" has user.v1 v1.raw listattr /src/hello.txt
+t "the symbolic link reads back" has hello.txt v1.raw readlink /src/link
+if [ -f src/sub/hardlink ]; then
+	t "the hard link has two links" has "Links: 2" v1.raw stat /src/hello.txt
+fi
+t "rename a file" A v1.raw mv /src/zero.bin /zero.bin
+t "remove it" A v1.raw rm /zero.bin
+mkdir -p many
+i=0
+while [ $i -lt 800 ]; do
+	echo "$i" > many/file-$i
+	i=$((i + 1))
+done
+t "make a directory for many files" A v1.raw mkdir /many
+t "add 800 files, splitting B-tree nodes" A v1.raw addall many /many
+t "the version 1 image verifies with a deep tree" verify v1.raw
+t "one of them reads back" same v1.raw /many/file-517 many/file-517
+t "rmall them" A v1.raw rmall /many
+t "the version 1 image verifies after rmall" verify v1.raw
+t "grow the version 1 container" A v1.raw grow 128m
+t "it verifies after growing" verify v1.raw
+t "and is still version 1" has "format version:      1" v1.raw info
+t "add a second version 1 volume" A v1.raw volume add -n Two
+t "use it" A v1.raw -V Two mkdir /in-two
+t "the two-volume version 1 image verifies" verify v1.raw
+f "a case-insensitive version 1 volume is refused" A v1.raw volume add -n CI -i
+f "version 1 snapshots are refused" A v1.raw snapshot create s1
+f "version 1 roles are refused" A v1.raw volume role system
+f "a version 1 volume reserve is refused" A v1.raw volume add -n R -R 1m
+t "export a version 1 image as UDIF" A v1.raw dmg v1.dmg
+t "the UDIF export verifies" verify v1.dmg
+t "and reads back" same v1.dmg /src/sub/r300k.bin src/sub/r300k.bin
+t "create a version 1 UDIF image" A v1new.dmg create 32m -a 1 -n D
+t "it verifies" verify v1new.dmg
+f "an unknown version is refused" A bad.raw create 32m -a 3
+rm -rf many v1.dmg v1new.dmg
+
 echo "# torn images"
-t "create an image to tear" A torn.raw create 64m -n Torn
+t "create an image to tear" A torn.raw create 64m -a 1 -n Torn
 t "add a file" A torn.raw add src/hello.txt /hello.txt
 omap=$("$TOOL" torn.raw info 2>/dev/null | sed -n 's/.*spaceman\/omap\/reaper: [^/]*\/ *\(0x[0-9a-f]*\).*/\1/p')
 t "zero its container object map" dd if=/dev/zero of=torn.raw bs=4096 seek=$((omap)) count=1 conv=notrunc

@@ -182,6 +182,14 @@ static int load_checkpoint(apfs_nx_t* nx, const nx_superblock_t* sb) {
 				ret = APFS_ECORRUPT;
 				break;
 			}
+			if(nx->version == 1 && (e->type & OBJECT_TYPE_MASK) == OBJECT_TYPE_SPACEMAN) {
+				free(nx->sm_v1_disk);
+				nx->sm_v1_disk = (uint8_t*)apfs_malloc(size);
+				memcpy(nx->sm_v1_disk, e->data, size);
+				ret = apfs_v1_sm_decode(nx->sm_v1_disk, e->data, size);
+				if(ret < 0)
+					break;
+			}
 		}
 		if(ret < 0)
 			break;
@@ -237,6 +245,7 @@ int apfs_nx_open(apfs_nx_t** out, io_func* io, uint64_t base, int writable) {
 	}
 	if(!apfs_obj_verify(buf, bs))
 		APFS_WARN("the superblock copy in block zero has a bad checksum");
+	nx->version = (LE64(sb0->nx_incompatible_features) & NX_INCOMPAT_VERSION1) ? 1 : 2;
 	if(LE64(sb0->nx_incompatible_features) & NX_INCOMPAT_FUSION) {
 		APFS_ERR("Fusion containers are not supported");
 		free(buf);
@@ -296,7 +305,8 @@ int apfs_nx_open(apfs_nx_t** out, io_func* io, uint64_t base, int writable) {
 
 	if(!best) {
 		APFS_ERR("no valid checkpoint found");
-			free(nx);
+		free(nx->sm_v1_disk);
+		free(nx);
 		return APFS_ECORRUPT;
 	}
 	best = NULL;
@@ -318,7 +328,8 @@ int apfs_nx_open(apfs_nx_t** out, io_func* io, uint64_t base, int writable) {
 		APFS_ERR("the container object map is unreadable; open the image read-only");
 	if(ret < 0) {
 		free_eph(nx);
-			free(nx->sbraw);
+		free(nx->sm_v1_disk);
+		free(nx->sbraw);
 		free(nx);
 		return ret;
 	}
@@ -356,11 +367,22 @@ static int write_checkpoint(apfs_nx_t* nx) {
 		apfs_eph_t* e = &nx->eph[i];
 		obj_phys_t* o = (obj_phys_t*)e->data;
 		uint32_t b, nblk = e->size / bs;
+		uint8_t* out = e->data;
 		o->o_xid = LE64(nx->txn);
-		apfs_obj_set_cksum(e->data, e->size);
+		if(nx->version == 1 && (e->type & OBJECT_TYPE_MASK) == OBJECT_TYPE_SPACEMAN) {
+			if(!nx->sm_v1_disk) {
+				nx->sm_v1_disk = (uint8_t*)apfs_malloc(e->size);
+				apfs_v1_sm_template(nx->sm_v1_disk, e->size);
+			}
+			ret = apfs_v1_sm_encode(e->data, nx->sm_v1_disk, e->size);
+			if(ret < 0)
+				return ret;
+			out = nx->sm_v1_disk;
+		}
+		apfs_obj_set_cksum(out, e->size);
 		for(b = 0; b < nblk; b++) {
 			paddr_t blk = data_base + (data_start + off + b) % data_blocks;
-			ret = apfs_write_blocks(nx, blk, 1, e->data + (size_t)b * bs);
+			ret = apfs_write_blocks(nx, blk, 1, out + (size_t)b * bs);
 			if(ret < 0)
 				return ret;
 		}
@@ -419,6 +441,14 @@ static int write_checkpoint(apfs_nx_t* nx) {
 	ret = apfs_write_obj(nx, desc_base + (desc_start + nmaps) % desc_blocks, nx->sbraw);
 	if(ret < 0)
 		return ret;
+	if(nx->version == 1) {
+		uint8_t* copy = (uint8_t*)apfs_malloc(bs);
+		memcpy(copy, nx->sbraw, bs);
+		apfs_v1_nx_block0(copy);
+		ret = apfs_write_obj(nx, 0, copy);
+		free(copy);
+		return ret;
+	}
 	return apfs_write_obj(nx, 0, nx->sbraw);
 }
 
@@ -464,6 +494,7 @@ int apfs_nx_close(apfs_nx_t* nx) {
 	apfs_omap_close(&nx->omap);
 	apfs_sm_close(nx);
 	free_eph(nx);
+	free(nx->sm_v1_disk);
 	free(nx->vsb_cands);
 	free(nx->sbraw);
 	free(nx);

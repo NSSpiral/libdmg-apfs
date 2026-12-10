@@ -210,6 +210,7 @@ typedef struct apfs_btree {
 	uint16_t fixed_vlen;           /* leaf value size; index values are 8 bytes */
 	int hashed;                    /* sealed catalog: index values carry child hashes */
 	int noheader;                  /* sealed catalog: nodes have no object header */
+	int v1;                        /* version 1 records */
 	uint32_t hash_size;
 	int loaded;
 	apfs_btnode_t** htab;
@@ -359,6 +360,7 @@ typedef struct {
 
 typedef struct apfs_nx {
 	io_func* io;
+	int version;                  /* on-disk format: 1 or 2 */
 	uint64_t base;                /* byte offset of the container within io */
 	uint32_t bs;
 	int writable;
@@ -373,6 +375,7 @@ typedef struct apfs_nx {
 	struct apfs_vol* vols[NX_MAX_FILE_SYSTEMS];
 	int dirty;
 	uint64_t blocks_written;
+	uint8_t* sm_v1_disk;          /* version 1 space manager as read */
 	int omap_lost;                /* container object map unreadable */
 	apfs_vsb_cand_t* vsb_cands;   /* volume superblocks found by scanning, newest first */
 	size_t nvsb_cands;
@@ -392,6 +395,24 @@ int apfs_read_obj(apfs_nx_t* nx, paddr_t bno, void* buf, uint32_t* type, uint32_
 int apfs_write_obj(apfs_nx_t* nx, paddr_t bno, void* buf);
 int apfs_dev_size_blocks(apfs_nx_t* nx, uint64_t* blocks);
 int apfs_nx_scan_volumes(apfs_nx_t* nx);
+
+/* Version 1 on-disk format (v1.c) */
+
+void apfs_v1_rec_lens(const apfs_btree_t* bt, const uint8_t* k, uint16_t klen, uint16_t vlen, int leaf,
+		uint16_t* klen_out, uint16_t* vlen_out);
+uint32_t apfs_v1_rec_disk_size(const apfs_btree_t* bt, const uint8_t* k, uint16_t klen, uint16_t vlen, int leaf);
+int apfs_v1_rec_decode(const apfs_btree_t* bt, int leaf, const uint8_t* k, uint16_t klen, const uint8_t* v, uint16_t vlen,
+		uint8_t* kout, uint16_t* klen_out, uint8_t* vout, uint16_t* vlen_out);
+int apfs_v1_rec_encode(const apfs_btree_t* bt, int leaf, const uint8_t* k, uint16_t klen, const uint8_t* v, uint16_t vlen,
+		uint8_t* kout, uint16_t* klen_out, uint8_t* vout, uint16_t* vlen_out);
+void apfs_v1_vsb_decode(const uint8_t* disk, uint8_t* sb, uint32_t bs);
+void apfs_v1_vsb_encode(const uint8_t* sb, uint8_t* disk, uint32_t bs);
+int apfs_v1_sm_decode(const uint8_t* disk, uint8_t* out, uint32_t size);
+int apfs_v1_sm_encode(const uint8_t* in, uint8_t* disk, uint32_t size);
+void apfs_v1_sm_template(uint8_t* disk, uint32_t size);
+void apfs_v1_nx_block0(uint8_t* sb);
+int apfs_vsb_read(apfs_nx_t* nx, paddr_t paddr, uint8_t* buf, uint32_t* type, xid_t* xid);
+int apfs_vsb_write(apfs_nx_t* nx, paddr_t paddr, const uint8_t* sb);
 
 /* Volumes (volume.c) */
 
@@ -645,6 +666,7 @@ typedef struct {
 	const uint8_t* uuid;          /* NULL to generate */
 	int nvols;
 	const apfs_vol_params_t* vols;
+	int version;                  /* on-disk format: 1 or 2 (default) */
 } apfs_mkfs_params_t;
 
 uint64_t apfs_mkfs_reserved_blocks(uint64_t size, uint32_t block_size);

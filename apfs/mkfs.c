@@ -183,9 +183,12 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 	uint8_t* sm_buf;
 	uint8_t uuid[16];
 	uint64_t now = apfs_time_now();
+	int version = params->version ? params->version : 2;
 	int ret = APFS_OK, v;
 
 	if(bs < NX_MINIMUM_BLOCK_SIZE || bs > NX_MAXIMUM_BLOCK_SIZE || (bs & (bs - 1)))
+		return APFS_EINVAL;
+	if(version != 1 && version != 2)
 		return APFS_EINVAL;
 	if(params->size < NX_MINIMUM_CONTAINER_SIZE) {
 		APFS_ERR("containers must be at least %u bytes", NX_MINIMUM_CONTAINER_SIZE);
@@ -207,6 +210,10 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 	ring = 16 * ipbm;
 	if(ring > SPACEMAN_IP_BM_BLOCK_COUNT_MAX)
 		return APFS_ERANGE;
+	if(version == 1 && ring != APFS_V1_SM_IP_BM_RING) {
+		APFS_ERR("version 1 containers are limited to one internal pool bitmap block");
+		return APFS_ERANGE;
+	}
 
 	desc_base = 1;
 	data_base = desc_base + desc_blocks;
@@ -236,6 +243,10 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 	sm_size = addr_off + 8 * (uint32_t)(ncab ? ncab : ncib) + 8;
 	sm_blocks = (sm_size + bs - 1) / bs;
 	sm_size = sm_blocks * bs;
+	if(version == 1 && sm_blocks != 1) {
+		APFS_ERR("the container is too large for a version 1 space manager");
+		return APFS_ERANGE;
+	}
 	xp_data_used = sm_blocks + 3; /* spaceman, reaper, two free queues */
 	if(xp_data_used * 2 > data_blocks)
 		return APFS_ERANGE;
@@ -356,8 +367,16 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 	}
 
 	/* checkpoint data: spaceman, reaper, free queues */
-	if(ret == APFS_OK)
+	if(ret == APFS_OK && version == 1) {
+		uint8_t* v1sm = (uint8_t*)apfs_malloc(sm_size);
+		apfs_v1_sm_template(v1sm, sm_size);
+		ret = apfs_v1_sm_encode(sm_buf, v1sm, sm_size);
+		if(ret == APFS_OK)
+			ret = write_object(io, base, bs, data_base, v1sm, sm_size);
+		free(v1sm);
+	} else if(ret == APFS_OK) {
 		ret = write_object(io, base, bs, data_base, sm_buf, sm_size);
+	}
 	if(ret == APFS_OK) {
 		nx_reaper_phys_t* r = (nx_reaper_phys_t*)buf;
 		memset(buf, 0, bs);
@@ -391,7 +410,7 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 	}
 	if(ret == APFS_OK) {
 		make_empty_fixed_root(buf, bs, omap_root_bno, OBJ_PHYSICAL, OBJECT_TYPE_OMAP,
-				BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL, 16, 16);
+				version == 1 ? APFS_V1_OMAP_TREE_FLAGS : BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL, 16, 16);
 		ret = write_object(io, base, bs, omap_root_bno, buf, bs);
 	}
 
@@ -433,7 +452,7 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 		sb->nx_magic = LE32(NX_MAGIC);
 		sb->nx_block_size = LE32(bs);
 		sb->nx_block_count = LE64(nblocks);
-		sb->nx_incompatible_features = LE64(NX_INCOMPAT_VERSION2);
+		sb->nx_incompatible_features = LE64(version == 1 ? NX_INCOMPAT_VERSION1 : NX_INCOMPAT_VERSION2);
 		if(params->uuid)
 			memcpy(uuid, params->uuid, 16);
 		else
@@ -454,12 +473,17 @@ int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 		sb->nx_spaceman_oid = LE64(SPACEMAN_OID);
 		sb->nx_omap_oid = LE64(omap_bno);
 		sb->nx_reaper_oid = LE64(REAPER_OID);
-		sb->nx_max_file_systems = LE32(max_volumes_for(nblocks * bs));
-		{
+		if(version == 1) {
+			sb->nx_test_type = LE32(APFS_V1_NX_TEST_TYPE);
+			sb->nx_max_file_systems = LE32(APFS_V1_NX_MAX_FILE_SYSTEMS);
+		} else {
 			uint64_t minblk = (nblocks * bs < 128ULL * 1024 * 1024) ? apfs_main_fq_node_limit(nblocks) : NX_EPH_MIN_BLOCK_COUNT;
+			sb->nx_max_file_systems = LE32(max_volumes_for(nblocks * bs));
 			sb->nx_ephemeral_info[0] = LE64((minblk << 32) | ((uint64_t)NX_MAX_FILE_SYSTEM_EPH_STRUCTS << 16) | NX_EPH_INFO_VERSION_1);
 		}
 		ret = write_object(io, base, bs, desc_base + 1, buf, bs);
+		if(ret == APFS_OK && version == 1)
+			apfs_v1_nx_block0(buf);
 		if(ret == APFS_OK)
 			ret = write_object(io, base, bs, 0, buf, bs);
 	}

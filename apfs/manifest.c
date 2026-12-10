@@ -952,6 +952,8 @@ static int manifest_export(apfs_vol_t *vol, const char *tree, const char *manife
               : inventory   ? "apple-firmware.apfs-inventory/1"
                             : APFS_NATIVE_SCHEMA);
         putn(c->doc, "block_size", vol->nx->bs);
+        if (vol->nx->version != 2)
+            putn(c->doc, "apfs_version", (uint64_t)vol->nx->version);
         json_object_object_add(c->doc, "volume", volume_export(vol));
         c->nodes = json_object_new_array();
         c->streams = json_object_new_array();

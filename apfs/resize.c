@@ -108,6 +108,10 @@ int apfs_nx_resize(apfs_nx_t* nx, uint64_t new_size) {
 		APFS_ERR("growing this much would need a bigger internal pool bitmap, which is not supported");
 		return APFS_EUNSUPP;
 	}
+	if(nx->version == 1 && LE32(p->sm_ip_bm_free_next_offset) + ((2 * ring + 7) & ~7U) + 8 * (ncab ? ncab : ncib) + 8 > e->size) {
+		APFS_ERR("the container would be too large for a version 1 space manager");
+		return APFS_EUNSUPP;
+	}
 	if(LE64(p->sm_fq[SFQ_IP].sfq_count)) {
 		apfs_eph_t* fq = apfs_nx_eph(nx, LE64(p->sm_fq[SFQ_IP].sfq_tree_oid));
 		/* the queued blocks belong to the old internal pool, which is released wholesale */
@@ -324,9 +328,11 @@ int apfs_nx_resize(apfs_nx_t* nx, uint64_t new_size) {
 		sm->ip_bitmap = ipbitmap;
 		sm->ip_dirty = 0;
 
-		nx->sb->nx_max_file_systems = LE32(max_volumes_for(newblocks * bs));
-		minblk = (newblocks * bs < 128ULL * 1024 * 1024) ? apfs_main_fq_node_limit(newblocks) : NX_EPH_MIN_BLOCK_COUNT;
-		nx->sb->nx_ephemeral_info[0] = LE64((minblk << 32) | ((uint64_t)NX_MAX_FILE_SYSTEM_EPH_STRUCTS << 16) | NX_EPH_INFO_VERSION_1);
+		if(nx->version != 1) {
+			nx->sb->nx_max_file_systems = LE32(max_volumes_for(newblocks * bs));
+			minblk = (newblocks * bs < 128ULL * 1024 * 1024) ? apfs_main_fq_node_limit(newblocks) : NX_EPH_MIN_BLOCK_COUNT;
+			nx->sb->nx_ephemeral_info[0] = LE64((minblk << 32) | ((uint64_t)NX_MAX_FILE_SYSTEM_EPH_STRUCTS << 16) | NX_EPH_INFO_VERSION_1);
+		}
 		nx->dirty = 1;
 		return APFS_OK;
 	}

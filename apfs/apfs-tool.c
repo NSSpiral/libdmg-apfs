@@ -896,7 +896,7 @@ static int do_create(const char* path, int argc, char** argv) {
 	}
 
 	if(argc < 2 || parse_size(argv[1], &size) < 0) {
-		fprintf(stderr, "usage: apfs-tool <image> create <size> [-b blocksize] [-u uuid] [-f raw|dmg|im4p]\n"
+		fprintf(stderr, "usage: apfs-tool <image> create <size> [-b blocksize] [-u uuid] [-f raw|dmg|im4p] [-a 1|2]\n"
 			"         [-n name] [-r role] [-i|-e] [-U uuid] [-O uid:gid] [-m mode] [-q quota] [-R reserve]\n"
 			"         [--volume [-n name] [-r role] ...]...\n");
 		return 1;
@@ -919,6 +919,14 @@ static int do_create(const char* path, int argc, char** argv) {
 			i++;
 		} else if(!strcmp(argv[i], "-f") && i + 1 < argc) {
 			format = argv[++i];
+			i++;
+		} else if((!strcmp(argv[i], "-a") || !strcmp(argv[i], "--apfs-version")) && i + 1 < argc) {
+			i++;
+			if(strcmp(argv[i], "1") && strcmp(argv[i], "2")) {
+				fprintf(stderr, "error: APFS version must be 1 or 2\n");
+				return 1;
+			}
+			mp.version = argv[i][0] - '0';
 			i++;
 		} else if(!strcmp(argv[i], "--volume")) {
 			if(nv >= NX_MAX_FILE_SYSTEMS)
@@ -1136,6 +1144,7 @@ static void usage(const char* prog) {
 	printf("                                           (default type isys)\n");
 	printf("\ncreate options:\n");
 	printf("  -b <bytes> block size   -u <uuid> container UUID   -f raw|dmg|im4p output format\n");
+	printf("  -a 1|2   APFS format version\n");
 	printf("  -n <name> volume name   -r <role> system, data, preboot, recovery, update, vm, xart, hardware, none\n");
 	printf("  -i case-insensitive (macOS default)   -e case- and normalization-sensitive\n");
 	printf("     (the default is case-sensitive and normalization-insensitive, like iOS)\n");

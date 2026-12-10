@@ -72,6 +72,12 @@ static void vol_set_flags(apfs_vol_t* vol) {
 	vol->hashed_names = (incompat & (APFS_INCOMPAT_CASE_INSENSITIVE | APFS_INCOMPAT_NORMALIZATION_INSENSITIVE)) != 0;
 	vol->sibling_maps = 1;
 	vol->sealed = (incompat & APFS_INCOMPAT_SEALED_VOLUME) != 0;
+	if(vol->nx->version == 1) {
+		vol->case_fold = 0;
+		vol->hashed_names = 0;
+		vol->sibling_maps = 0;
+		vol->sealed = 0;
+	}
 }
 
 static int vol_open_trees(apfs_vol_t* vol, apfs_omap_t* omap, oid_t root_tree, oid_t extref, oid_t snapmeta, xid_t read_xid) {
@@ -82,6 +88,7 @@ static int vol_open_trees(apfs_vol_t* vol, apfs_omap_t* omap, oid_t root_tree, o
 	apfs_bt_init(&vol->fs, nx, vol, omap, LE32(vsb->apfs_root_tree_type) & OBJ_STORAGETYPE_MASK,
 			OBJECT_TYPE_FSTREE, root_tree, apfs_cmp_fs);
 	vol->fs.read_xid = read_xid;
+	vol->fs.v1 = nx->version == 1;
 	ret = apfs_bt_load(&vol->fs);
 	if(ret < 0 && !(LE64(vsb->apfs_fs_flags) & APFS_FS_UNENCRYPTED) && ret != APFS_ENOMEM) {
 		apfs_bt_close(&vol->fs);
@@ -95,12 +102,14 @@ static int vol_open_trees(apfs_vol_t* vol, apfs_omap_t* omap, oid_t root_tree, o
 
 	if(extref) {
 		apfs_bt_init(&vol->extref, nx, vol, NULL, OBJ_PHYSICAL, OBJECT_TYPE_BLOCKREFTREE, extref, apfs_cmp_fs);
+		vol->extref.v1 = nx->version == 1;
 		ret = apfs_bt_load(&vol->extref);
 		if(ret < 0)
 			return ret;
 	}
 	if(snapmeta) {
 		apfs_bt_init(&vol->snapmeta, nx, vol, NULL, OBJ_PHYSICAL, OBJECT_TYPE_SNAPMETATREE, snapmeta, apfs_cmp_fs);
+		vol->snapmeta.v1 = nx->version == 1;
 		ret = apfs_bt_load(&vol->snapmeta);
 		if(ret < 0)
 			return ret;
@@ -148,7 +157,7 @@ static int vol_load(apfs_vol_t* vol, int quiet) {
 	uint32_t type;
 	int ret;
 
-	ret = apfs_read_obj(nx, vol->paddr, vol->raw, &type, NULL, NULL, NULL);
+	ret = apfs_vsb_read(nx, vol->paddr, vol->raw, &type, NULL);
 	if(ret < 0 || (type & OBJECT_TYPE_MASK) != OBJECT_TYPE_FS || LE32(vol->sb->apfs_magic) != APFS_MAGIC) {
 		if(!quiet)
 			APFS_ERR("block 0x%llx is not a volume superblock", (unsigned long long)vol->paddr);
@@ -256,6 +265,10 @@ int apfs_vol_open_snapshot(apfs_nx_t* nx, int index, const char* snapname, apfs_
 	uint32_t type;
 	int ret;
 
+	if(nx->version == 1) {
+		APFS_ERR("snapshots of version 1 volumes are not supported");
+		return APFS_EUNSUPP;
+	}
 	ret = apfs_vol_open(nx, index, &live);
 	if(ret < 0)
 		return ret;
@@ -381,7 +394,7 @@ int apfs_vol_flush(apfs_vol_t* vol) {
 	vsb->apfs_o.o_xid = LE64(nx->txn);
 	vsb->apfs_o.o_type = LE32(OBJ_VIRTUAL | OBJECT_TYPE_FS);
 	vsb->apfs_o.o_subtype = 0;
-	ret = apfs_write_obj(nx, vol->paddr, vol->raw);
+	ret = apfs_vsb_write(nx, vol->paddr, vol->raw);
 	if(ret < 0)
 		return ret;
 	vol->dirty = 0;
@@ -451,7 +464,12 @@ int apfs_vol_rename(apfs_vol_t* vol, const char* name) {
 }
 
 int apfs_vol_set_role(apfs_vol_t* vol, uint16_t role) {
-	int ret = apfs_vol_mark_dirty(vol);
+	int ret;
+	if(vol->nx->version == 1) {
+		APFS_ERR("version 1 volumes have no role");
+		return APFS_EUNSUPP;
+	}
+	ret = apfs_vol_mark_dirty(vol);
 	if(ret < 0)
 		return ret;
 	vol->sb->apfs_role = LE16(role);
@@ -498,6 +516,16 @@ int apfs_vol_create(apfs_nx_t* nx, const apfs_vol_params_t* params, int* index_o
 
 	if(strlen(name) >= APFS_VOLNAME_LEN)
 		return APFS_ENAMETOOLONG;
+	if(nx->version == 1 && !params->case_sensitive) {
+		APFS_ERR("version 1 volumes are always case-sensitive");
+		return APFS_EUNSUPP;
+	}
+	if(nx->version == 1 && params->reserve_blocks) {
+		APFS_ERR("version 1 volumes have no block reserve");
+		return APFS_EUNSUPP;
+	}
+	if(nx->version == 1 && params->role)
+		APFS_WARN("version 1 volumes have no role; ignoring %s", apfs_role_name(params->role));
 	if(max > NX_MAX_FILE_SYSTEMS)
 		max = NX_MAX_FILE_SYSTEMS;
 	for(index = 0; index < (int)max; index++)
@@ -549,6 +577,13 @@ int apfs_vol_create(apfs_nx_t* nx, const apfs_vol_params_t* params, int* index_o
 	s->apfs_next_doc_id = LE32(3);
 	s->apfs_fs_flags = LE64(APFS_FS_UNENCRYPTED);
 	s->apfs_role = LE16(params->role);
+	if(nx->version == 1) {
+		s->apfs_features = 0;
+		s->apfs_incompatible_features = 0;
+		s->apfs_fs_quota_block_count = 0;
+		s->apfs_role = 0;
+		s->apfs_fext_tree_type = 0;
+	}
 	s->apfs_last_mod_time = LE64(now);
 	if(params->uuid)
 		memcpy(s->apfs_vol_uuid, params->uuid, 16);
@@ -563,15 +598,18 @@ int apfs_vol_create(apfs_nx_t* nx, const apfs_vol_params_t* params, int* index_o
 	ret = apfs_omap_create(&vol->omap, nx, vol, 0);
 	if(ret == APFS_OK) {
 		apfs_bt_init(&vol->fs, nx, vol, &vol->omap, OBJ_VIRTUAL, OBJECT_TYPE_FSTREE, 0, apfs_cmp_fs);
-		ret = apfs_bt_create(&vol->fs, BTREE_SEQUENTIAL_INSERT | BTREE_KV_NONALIGNED, 0, 0);
+		vol->fs.v1 = nx->version == 1;
+		ret = apfs_bt_create(&vol->fs, vol->fs.v1 ? APFS_V1_FSTREE_FLAGS : BTREE_SEQUENTIAL_INSERT | BTREE_KV_NONALIGNED, 0, 0);
 	}
 	if(ret == APFS_OK) {
 		apfs_bt_init(&vol->extref, nx, vol, NULL, OBJ_PHYSICAL, OBJECT_TYPE_BLOCKREFTREE, 0, apfs_cmp_fs);
-		ret = apfs_bt_create(&vol->extref, BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL | BTREE_KV_NONALIGNED, 0, 0);
+		vol->extref.v1 = nx->version == 1;
+		ret = apfs_bt_create(&vol->extref, vol->extref.v1 ? APFS_V1_EXTREF_FLAGS : BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL | BTREE_KV_NONALIGNED, 0, 0);
 	}
 	if(ret == APFS_OK) {
 		apfs_bt_init(&vol->snapmeta, nx, vol, NULL, OBJ_PHYSICAL, OBJECT_TYPE_SNAPMETATREE, 0, apfs_cmp_fs);
-		ret = apfs_bt_create(&vol->snapmeta, BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL | BTREE_KV_NONALIGNED, 0, 0);
+		vol->snapmeta.v1 = nx->version == 1;
+		ret = apfs_bt_create(&vol->snapmeta, vol->snapmeta.v1 ? APFS_V1_SNAPMETA_FLAGS : BTREE_SEQUENTIAL_INSERT | BTREE_PHYSICAL | BTREE_KV_NONALIGNED, 0, 0);
 	}
 	if(ret < 0)
 		return ret;

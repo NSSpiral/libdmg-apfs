@@ -15,6 +15,7 @@
 
 #define NODE_HDR_SIZE 56
 #define NODE_INFO_SIZE 40
+#define APFS_BT_V1_MAX_REC NX_MAXIMUM_BLOCK_SIZE
 
 typedef struct {
 	int depth;
@@ -244,10 +245,16 @@ static uint32_t node_toc_bytes(const apfs_btree_t* bt, const apfs_btnode_t* n) {
 	return var_toc_bytes(n->nrec);
 }
 
-static uint32_t node_payload(const apfs_btnode_t* n) {
+static uint32_t rec_bytes(const apfs_btree_t* bt, const apfs_btnode_t* n, const apfs_btrec_t* r) {
+	if(bt->v1)
+		return apfs_v1_rec_disk_size(bt, r->k, r->klen, r->vlen, n->level == 0);
+	return r->klen + (r->vlen == 0xffff ? 0 : r->vlen);
+}
+
+static uint32_t node_payload(const apfs_btree_t* bt, const apfs_btnode_t* n) {
 	uint32_t i, total = 0;
 	for(i = 0; i < n->nrec; i++)
-		total += n->rec[i].klen + (n->rec[i].vlen == 0xffff ? 0 : n->rec[i].vlen);
+		total += rec_bytes(bt, n, &n->rec[i]);
 	return total;
 }
 
@@ -258,7 +265,7 @@ static int node_fits(const apfs_btree_t* bt, const apfs_btnode_t* n, int is_root
 		return 0;
 	if(toc > avail)
 		return 0;
-	return node_payload(n) <= avail - toc;
+	return node_payload(bt, n) <= avail - toc;
 }
 
 /* Parse a raw node block into records */
@@ -330,7 +337,18 @@ static int node_parse(apfs_btree_t* bt, apfs_btnode_t* n, const uint8_t* raw) {
 			}
 			vp = raw + val_end - voff;
 		}
-		rec_set(&n->rec[i], kp, (uint16_t)klen, vp, (uint16_t)vlen);
+		if(bt->v1) {
+			uint8_t kb[APFS_BT_V1_MAX_REC];
+			uint8_t vb[APFS_BT_V1_MAX_REC];
+			uint16_t dkl, dvl;
+			if(apfs_v1_rec_decode(bt, level == 0, kp, (uint16_t)klen, vp, (uint16_t)vlen, kb, &dkl, vb, &dvl) < 0) {
+				APFS_ERR("B-tree node 0x%llx: record %u is not a valid version 1 record", (unsigned long long)n->paddr, i);
+				return APFS_ECORRUPT;
+			}
+			rec_set(&n->rec[i], kb, dkl, dvl == 0xffff ? NULL : vb, dvl);
+		} else {
+			rec_set(&n->rec[i], kp, (uint16_t)klen, vp, (uint16_t)vlen);
+		}
 		n->nrec++;
 	}
 	return APFS_OK;
@@ -368,25 +386,37 @@ static void node_serialize(apfs_btree_t* bt, apfs_btnode_t* n, uint8_t* raw) {
 
 	for(i = 0; i < n->nrec; i++) {
 		apfs_btrec_t* r = &n->rec[i];
-		uint16_t vbytes = r->vlen == 0xffff ? 0 : r->vlen;
+		const uint8_t* k = r->k;
+		const uint8_t* v = r->v;
+		uint16_t klen = r->klen, vlen = r->vlen;
+		uint16_t vbytes;
+		uint8_t kb[APFS_BT_V1_MAX_REC];
+		uint8_t vb[APFS_BT_V1_MAX_REC];
 
-		memcpy(raw + key_start + koff, r->k, r->klen);
-		if(r->vlen != 0xffff) {
-			voff += vbytes;
-			memcpy(raw + val_end - voff, r->v, vbytes);
+		if(bt->v1) {
+			apfs_v1_rec_encode(bt, n->level == 0, r->k, r->klen, r->v, r->vlen, kb, &klen, vb, &vlen);
+			k = kb;
+			v = vb;
+		}
+		vbytes = vlen == 0xffff ? 0 : vlen;
+
+		memcpy(raw + key_start + koff, k, klen);
+		if(vlen != 0xffff) {
+			voff += bt->v1 ? ((vbytes + 7U) & ~7U) : vbytes;
+			memcpy(raw + val_end - voff, v, vbytes);
 		}
 		if(bt->fixed) {
 			uint8_t* e = raw + NODE_HDR_SIZE + i * 4;
 			apfs_put16(e, (uint16_t)koff);
-			apfs_put16(e + 2, r->vlen == 0xffff ? BTOFF_INVALID : (uint16_t)voff);
+			apfs_put16(e + 2, vlen == 0xffff ? BTOFF_INVALID : (uint16_t)voff);
 		} else {
 			uint8_t* e = raw + NODE_HDR_SIZE + i * 8;
 			apfs_put16(e, (uint16_t)koff);
-			apfs_put16(e + 2, r->klen);
+			apfs_put16(e + 2, klen);
 			apfs_put16(e + 4, (uint16_t)voff);
-			apfs_put16(e + 6, r->vlen);
+			apfs_put16(e + 6, vlen);
 		}
-		koff += r->klen;
+		koff += bt->v1 ? ((klen + 7U) & ~7U) : klen;
 	}
 
 	/* free space between the keys and the values; free lists are empty */
@@ -973,7 +1003,7 @@ int apfs_bt_iter_next(apfs_btiter_t* it) {
 /* Modification */
 
 static int choose_split(const apfs_btree_t* bt, const apfs_btnode_t* n, int append) {
-	uint32_t total = node_payload(n);
+	uint32_t total = node_payload(bt, n);
 	uint32_t acc = 0, i;
 	int m;
 
@@ -993,7 +1023,7 @@ static int choose_split(const apfs_btree_t* bt, const apfs_btnode_t* n, int appe
 	}
 
 	for(i = 0; i < n->nrec; i++) {
-		acc += n->rec[i].klen + (n->rec[i].vlen == 0xffff ? 0 : n->rec[i].vlen);
+		acc += rec_bytes(bt, n, &n->rec[i]);
 		if(acc * 2 >= total)
 			break;
 	}
@@ -1182,6 +1212,12 @@ int apfs_bt_insert(apfs_btree_t* bt, const void* key, uint16_t klen, const void*
 	} else {
 		node_insert_rec(leaf, (uint32_t)pos, key, klen, val, vlen);
 		bt->info.bt_key_count++;
+	}
+	if(bt->v1) {
+		uint16_t ekl, evl;
+		apfs_v1_rec_lens(bt, (const uint8_t*)key, klen, vlen, 1, &ekl, &evl);
+		klen = ekl;
+		vbytes = evl == 0xffff ? 0 : evl;
 	}
 	if(klen > bt->info.bt_longest_key)
 		bt->info.bt_longest_key = klen;

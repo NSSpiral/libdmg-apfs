@@ -407,6 +407,10 @@ static int update_reserves(apfs_nx_t* nx, spaceman_phys_t* p) {
 	uint8_t* buf = NULL;
 	int i, ret;
 
+	/* version 1 volumes have no reserve; keep the container's totals */
+	if(nx->version == 1)
+		return APFS_OK;
+
 	for(i = 0; i < NX_MAX_FILE_SYSTEMS; i++) {
 		const apfs_superblock_t* vsb;
 		uint64_t reserve, alloc;
@@ -422,7 +426,7 @@ static int update_reserves(apfs_nx_t* nx, spaceman_phys_t* p) {
 				buf = (uint8_t*)apfs_malloc(nx->bs);
 			ret = apfs_omap_lookup(&nx->omap, oid, 0, &paddr, NULL, NULL);
 			if(ret == APFS_OK)
-				ret = apfs_read_obj(nx, paddr, buf, NULL, NULL, NULL, NULL);
+				ret = apfs_vsb_read(nx, paddr, buf, NULL, NULL);
 			if(ret < 0) {
 				free(buf);
 				return ret;
