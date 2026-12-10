@@ -169,6 +169,23 @@ uint64_t apfs_mkfs_reserved_blocks(uint64_t size, uint32_t bs) {
     return 1+desc_blocks_for(blocks)+data_blocks_for(blocks)+16*ipbm+pool+2;
 }
 
+/* Smallest power-of-two container that apfs_mkfs accepts for this block size */
+uint64_t apfs_mkfs_minimum_size(uint32_t bs) {
+	uint64_t n = 1, size = NX_MINIMUM_CONTAINER_SIZE;
+	if(apfs_mkfs_reserved_blocks(bs, bs) == UINT64_MAX)
+		return 0;
+	while(apfs_mkfs_reserved_blocks(n * bs, bs) + 16 > n)
+		n++;
+	while(size < n * bs)
+		size <<= 1;
+	return size;
+}
+
+/* Past the last metadata table step, usable space never shrinks across a 1 MiB step */
+uint64_t apfs_mkfs_monotonic_size(uint32_t bs) {
+	return (uint64_t)262144 * bs;
+}
+
 int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params) {
 	uint32_t bs = params->block_size ? params->block_size : NX_DEFAULT_BLOCK_SIZE;
 	uint64_t nblocks = params->size / bs;

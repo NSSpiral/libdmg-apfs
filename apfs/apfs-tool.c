@@ -1110,7 +1110,7 @@ static void usage(const char* prog) {
 	printf("  chmod [-R] <mode> <path>                 change permissions (octal)\n");
 	printf("  chown [-R] <uid>:<gid> <path>            change owner\n");
 	printf("  rmall [path]                             remove a directory tree\n");
-	printf("  shrink <size>                         rebuild a smaller bare single-volume image, 64 MiB..2 GiB\n");
+	printf("  shrink <size>                         rebuild a smaller bare single-volume image\n");
 	printf("  fit TREE --manifest JSON [--size N] [--reserve N] [--maximum N]\n");
 	printf("  fit TREE --metadata JSON --like NATIVE [--size N] [--reserve N] [--maximum N]\n");
 	printf("  addall [--legacy-hardlinks] [-c algo] [-s] [-P] [-O uid:gid] [-X] <dir> [dst]\n");

@@ -670,6 +670,8 @@ typedef struct {
 } apfs_mkfs_params_t;
 
 uint64_t apfs_mkfs_reserved_blocks(uint64_t size, uint32_t block_size);
+uint64_t apfs_mkfs_minimum_size(uint32_t block_size);
+uint64_t apfs_mkfs_monotonic_size(uint32_t block_size);
 int apfs_mkfs(io_func* io, uint64_t base, const apfs_mkfs_params_t* params);
 int apfs_nx_resize(apfs_nx_t* nx, uint64_t new_size);
 

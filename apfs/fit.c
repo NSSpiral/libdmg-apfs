@@ -1,4 +1,7 @@
-/* Memory-backed native allocation planning and checked offline shrinking. */
+/* File-backed native allocation planning and checked offline shrinking. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "apfs/fit.h"
 #include "apfs/apfs.h"
 #include "apfs/image.h"
@@ -185,19 +188,17 @@ static int shrink_image(int argc, char **argv) {
     plan_context p = {0};
     fit_image image = {0};
     int ret = 1;
-    if (argc != 4 || !fit_size(argv[3], &size) || size < 64 * FIT_MIB || size > FIT_LIMIT ||
+    if (argc != 4 || !fit_size(argv[3], &size) || fit_supervise(path, "apfs-shrink", &workspace) ||
         lstat(path, &original) || (!S_ISREG(original.st_mode) || original.st_nlink != 1) ||
         size >= (uint64_t)original.st_size)
         goto done;
     if (apfs_image_open(path, 0, &source) < 0)
         goto done;
     if (source->format != APFS_IMG_RAW || source->base || source->length != (uint64_t)original.st_size ||
-        apfs_nx_volume_count(source->nx) != 1 || size % source->nx->bs || apfs_verify(source->nx, 0) < 0)
+        apfs_nx_volume_count(source->nx) != 1 || size % source->nx->bs ||
+        size < apfs_mkfs_minimum_size(source->nx->bs) || apfs_verify(source->nx, 0) < 0)
         goto done;
     if (apfs_vol_open(source->nx, 0, &volume) < 0)
-        goto done;
-    workspace = fit_workspace("apfs-shrink");
-    if (!workspace)
         goto done;
     tree = malloc(strlen(workspace) + 16);
     manifest = malloc(strlen(workspace) + 24);
@@ -255,16 +256,11 @@ done:
     if (source)
         apfs_image_close(source, 0);
     fit_release(&image);
-    if (workspace) {
-        if (fit_remove_tree(workspace))
-            fprintf(stderr, "cannot remove shrink workspace %s\n", workspace);
-        free(workspace);
-    }
     free(tree);
     free(manifest);
     if (ret)
         fprintf(stderr, "shrink failed; source image was not replaced (requires a bare, unencrypted, "
-                        "unsealed single volume without snapshots; 64 MiB..2 GiB)\n");
+                        "unsealed single volume without snapshots)\n");
     return ret;
 }
 static int fit_usage(void) {
@@ -277,7 +273,7 @@ int apfs_fit_command(int argc, char **argv) {
     plan_context p = {0};
     fit_image image = {0};
     const char *like = NULL;
-    fit_options options = {2 * FIT_MIB, 0, FIT_LIMIT, 0};
+    fit_options options = {2 * FIT_MIB, 0, FIT_UNLIMITED, 0};
     int i, ret = 1;
     if (argc >= 3 && !strcmp(argv[2], "shrink"))
         return shrink_image(argc, argv);
@@ -311,7 +307,10 @@ int apfs_fit_command(int argc, char **argv) {
     }
     if (!p.manifest || (p.portable != (like != NULL)))
         return fit_usage();
-    if (!fit_options_valid(&options, 64 * FIT_MIB) || load_config(&p, like ? like : p.manifest))
+    if (load_config(&p, like ? like : p.manifest))
+        return 1;
+    uint64_t floor = apfs_mkfs_minimum_size(p.mkfs.block_size);
+    if (!fit_options_valid(&options, floor) || fit_supervise(argv[1], NULL, NULL))
         return 1;
     uint64_t reserve = options.reserve, exact = options.exact, maximum = options.maximum;
     if (p.portable) {
@@ -324,8 +323,8 @@ int apfs_fit_command(int argc, char **argv) {
         apfs_compress_cache = cached_chunk;
     }
     int planned = 1;
-    uint64_t start = 64 * FIT_MIB, end = maximum < FIT_LIMIT ? maximum : FIT_LIMIT;
-    end -= end % FIT_MIB;
+    uint64_t start = floor, end = maximum - maximum % FIT_MIB;
+    uint64_t monotonic = apfs_mkfs_monotonic_size(p.mkfs.block_size);
     if (exact)
         planned = fit_plan(build_image, &p, start, maximum, exact, reserve, &image);
     else if (end >= start) {
@@ -333,9 +332,10 @@ int apfs_fit_command(int argc, char **argv) {
         for (uint64_t size = start + FIT_MIB;; size += FIT_MIB) {
             uint64_t available =
                 size / p.mkfs.block_size - apfs_mkfs_reserved_blocks(size, p.mkfs.block_size);
-            if (size > end || available < previous) {
-                planned = fit_plan(build_image, &p, start, size - FIT_MIB, 0, reserve, &image);
-                if (planned != 2 || size > end)
+            if (size > end || available < previous || size > monotonic) {
+                uint64_t last = size > end || available < previous ? size - FIT_MIB : end;
+                planned = fit_plan(build_image, &p, start, last, 0, reserve, &image);
+                if (planned != 2 || last == end)
                     break;
                 fit_release(&image);
                 start = size;
