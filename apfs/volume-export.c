@@ -24,7 +24,12 @@ static char* workspace_path(void) {
 	return path;
 }
 
-static int clone_allocated(apfs_nx_t* nx, const char* path) {
+/* `only` replaces a stale allocation bitmap */
+static int keep(apfs_nx_t* nx, const uint8_t* only, uint64_t i) {
+	return only ? bit_get(only, i) : bit_get(nx->sm.bitmap, i);
+}
+
+static int clone_allocated(apfs_nx_t* nx, const uint8_t* only, const char* path) {
 	uint64_t blocks = LE64(nx->sb->nx_block_count), first;
 	uint32_t bs = nx->bs, chunk = (1U << 20) / bs;
 	uint8_t* buf;
@@ -36,13 +41,13 @@ static int clone_allocated(apfs_nx_t* nx, const char* path) {
 	buf = (uint8_t*)apfs_malloc(1 << 20);
 	for(first = 0; first < blocks; first += chunk) {
 		uint32_t n = blocks - first < chunk ? (uint32_t)(blocks - first) : chunk, i;
-		for(i = 0; i < n && !bit_get(nx->sm.bitmap, first + i); i++);
+		for(i = 0; i < n && !keep(nx, only, first + i); i++);
 		if(i == n) continue;
 		if(!nx->io->read(nx->io, (off_t)(nx->base + first * bs), (size_t)n * bs, buf)) {
 			ret = APFS_EIO; break;
 		}
 		for(i = 0; i < n; i++)
-			if(!bit_get(nx->sm.bitmap, first + i)) memset(buf + (size_t)i * bs, 0, bs);
+			if(!keep(nx, only, first + i)) memset(buf + (size_t)i * bs, 0, bs);
 		if(!out->write(out, (off_t)(first * bs), (size_t)n * bs, buf)) {
 			ret = APFS_EIO; break;
 		}
@@ -50,6 +55,44 @@ static int clone_allocated(apfs_nx_t* nx, const char* path) {
 	free(buf);
 	CLOSE(out);
 	return ret;
+}
+
+/* The checkpoint predates the volume, so its bitmap and free queues are stale */
+static int rebuild_omap(apfs_nx_t* nx, apfs_vol_t* source, const uint8_t* used, uint64_t charged) {
+	apfs_vol_t* vol;
+	apfs_nx_t* src = source->nx;
+	uint64_t i, blocks = LE64(nx->sb->nx_block_count);
+	xid_t newest = source->xid;
+	size_t k;
+	int ret;
+	for(k = 0; k < src->nvsb_cands; k++)
+		if(src->vsb_cands[k].xid > newest) newest = src->vsb_cands[k].xid;
+	if(LE64(nx->sb->nx_next_xid) <= newest) nx->sb->nx_next_xid = LE64(newest + 1);
+	ret = apfs_nx_begin(nx);
+	if(ret < 0) return ret;
+	for(i = 0; i < blocks; i++)
+		if(bit_get(used, i) && !bit_get(nx->sm.bitmap, i)) {
+			ret = apfs_sm_mark_used(nx, i, 1);
+			if(ret < 0) return ret;
+		}
+	ret = apfs_sm_drop_free_queues(nx);
+	if(ret < 0) return ret;
+	ret = apfs_omap_create(&nx->omap, nx, NULL, 0);
+	if(ret < 0) return ret;
+	ret = apfs_omap_set(&nx->omap, source->oid, source->xid, 0, source->paddr);
+	if(ret < 0) return ret;
+	nx->sb->nx_omap_oid = LE64(nx->omap.paddr);
+	nx->omap_lost = 0;
+	nx->dirty = 1;
+	ret = apfs_vol_open(nx, source->index, &vol);
+	if(ret < 0) return ret;
+	if(LE64(vol->sb->apfs_fs_alloc_count) != charged) {
+		fprintf(stderr, "warning: volume %d counts %llu allocated blocks but uses %llu; correcting it\n", source->index,
+			(unsigned long long)LE64(vol->sb->apfs_fs_alloc_count), (unsigned long long)charged);
+		vol->sb->apfs_fs_alloc_count = LE64(charged);
+		vol->dirty = 1;
+	}
+	return APFS_OK;
 }
 
 static int detach_siblings(apfs_nx_t* nx, int selected) {
@@ -158,6 +201,8 @@ static int export_filtered_raw(apfs_nx_t* nx, const char* path) {
 
 int apfs_export_volume(apfs_vol_t* source, const char* output, const char* format) {
 	char *work = NULL, *raw = NULL, *outtmp = NULL;
+	uint8_t* used = NULL;
+	uint64_t charged = 0;
 	apfs_image_t* image = NULL;
 	plat_stat_t st;
 	uint8_t random[16];
@@ -173,11 +218,19 @@ int apfs_export_volume(apfs_vol_t* source, const char* output, const char* forma
 	if(plat_mkdir(work, 0700) < 0) { ret = APFS_EIO; goto done; }
 	made_work = 1;
 	raw = plat_join(work, "container.raw");
-	ret = clone_allocated(source->nx, raw);
+	if(source->nx->omap_lost) {
+		fprintf(stderr, "warning: the container object map is lost; rebuilding it from volume %d\n", source->index);
+		ret = apfs_vol_reachable_blocks(source->nx, source->index, &used, &charged);
+		if(ret < 0) goto done;
+	}
+	ret = clone_allocated(source->nx, used, raw);
 	if(ret < 0) goto done;
+	apfs_nx_allow_lost_omap = used != NULL;
 	ret = apfs_image_open(raw, 1, &image);
+	apfs_nx_allow_lost_omap = 0;
 	if(ret < 0) goto done;
-	ret = detach_siblings(image->nx, source->index);
+	if(used) ret = rebuild_omap(image->nx, source, used, charged);
+	if(ret == APFS_OK) ret = detach_siblings(image->nx, source->index);
 	if(apfs_image_close(image, ret == APFS_OK) < 0) ret = APFS_EIO;
 	image = NULL;
 	if(ret < 0) goto done;
@@ -212,7 +265,7 @@ done:
 		if(raw) plat_remove(raw);
 		plat_remove(work);
 	}
-	free(work); free(raw); free(outtmp);
+	free(work); free(raw); free(outtmp); free(used);
 	if(ret < 0) fprintf(stderr, "error: volume export failed: %s\n", apfs_strerror(ret));
 	return ret;
 }

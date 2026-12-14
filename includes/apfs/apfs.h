@@ -338,6 +338,8 @@ int apfs_sm_alloc_block(struct apfs_nx* nx, struct apfs_vol* owner, paddr_t* pad
 int apfs_sm_free(struct apfs_nx* nx, struct apfs_vol* owner, paddr_t start, uint64_t count);
 int apfs_sm_is_free(struct apfs_nx* nx, paddr_t start, uint64_t count);
 int apfs_sm_mark_used(struct apfs_nx* nx, paddr_t start, uint64_t count);
+/* Empties the main and tier-2 free queues; their blocks stay allocated */
+int apfs_sm_drop_free_queues(struct apfs_nx* nx);
 int apfs_sm_flush(struct apfs_nx* nx);
 uint64_t apfs_sm_free_blocks(struct apfs_nx* nx);
 
@@ -388,6 +390,9 @@ int apfs_nx_commit(apfs_nx_t* nx);
 int apfs_nx_close(apfs_nx_t* nx);
 oid_t apfs_nx_new_oid(apfs_nx_t* nx);
 apfs_eph_t* apfs_nx_eph(apfs_nx_t* nx, oid_t oid);
+void apfs_nx_eph_remove(apfs_nx_t* nx, oid_t oid);
+/* Lets a writable open succeed without the container object map, for callers that rebuild it */
+extern int apfs_nx_allow_lost_omap;
 int apfs_nx_volume_count(apfs_nx_t* nx);
 int apfs_read_blocks(apfs_nx_t* nx, paddr_t bno, uint64_t count, void* buf);
 int apfs_write_blocks(apfs_nx_t* nx, paddr_t bno, uint64_t count, const void* buf);
@@ -689,6 +694,8 @@ int apfs_vol_root_hash_metadata(apfs_vol_t* vol, uint8_t out[APFS_ROOT_HASH_META
 int apfs_verify(apfs_nx_t* nx, int verbose);
 /* Caller owns the reachable-block and pending-free bitmaps, even on error. */
 int apfs_reachable_blocks(apfs_nx_t* nx, uint8_t** used, uint8_t** pending);
+/* Blocks used by the container and one volume; problems are not reported. Works with a lost object map. */
+int apfs_vol_reachable_blocks(apfs_nx_t* nx, int index, uint8_t** used, uint64_t* charged);
 /* Check native logical records before importing any blocks. */
 int apfs_verify_fs_records(apfs_vol_t* vol, const apfs_kv_t* records, size_t count);
 

@@ -68,6 +68,21 @@ int apfs_write_obj(apfs_nx_t* nx, paddr_t bno, void* buf) {
 	return apfs_write_blocks(nx, bno, 1, buf);
 }
 
+int apfs_nx_allow_lost_omap = 0;
+
+void apfs_nx_eph_remove(apfs_nx_t* nx, oid_t oid) {
+	uint32_t i;
+	for(i = 0; i < nx->neph; i++) {
+		if(nx->eph[i].oid != oid)
+			continue;
+		free(nx->eph[i].data);
+		memmove(&nx->eph[i], &nx->eph[i + 1], (nx->neph - i - 1) * sizeof(apfs_eph_t));
+		nx->neph--;
+		nx->dirty = 1;
+		return;
+	}
+}
+
 apfs_eph_t* apfs_nx_eph(apfs_nx_t* nx, oid_t oid) {
 	uint32_t i;
 	for(i = 0; i < nx->neph; i++)
@@ -314,13 +329,14 @@ int apfs_nx_open(apfs_nx_t** out, io_func* io, uint64_t base, int writable) {
 
 	{
 		int verbosity = apfs_verbosity;
-		if(!writable && verbosity < 3)
+		if((!writable || apfs_nx_allow_lost_omap) && verbosity < 3)
 			apfs_verbosity = -1;
 		ret = apfs_omap_open(&nx->omap, nx, NULL, LE64(nx->sb->nx_omap_oid));
 		apfs_verbosity = verbosity;
 	}
-	if(ret < 0 && !writable && ret != APFS_ENOMEM) {
-		APFS_WARN("the container object map is unreadable; scanning for volumes");
+	if(ret < 0 && (!writable || apfs_nx_allow_lost_omap) && ret != APFS_ENOMEM) {
+		if(!writable)
+			APFS_WARN("the container object map is unreadable; scanning for volumes");
 		nx->omap_lost = 1;
 		ret = APFS_OK;
 	}

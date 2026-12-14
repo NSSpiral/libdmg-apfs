@@ -592,13 +592,19 @@ rm -rf many v1.dmg v1new.dmg
 echo "# torn images"
 t "create an image to tear" A torn.raw create 64m -a 1 -n Torn
 t "add a file" A torn.raw add src/hello.txt /hello.txt
+t "add a second volume to the torn image" A torn.raw volume add -n Other
 omap=$("$TOOL" torn.raw info 2>/dev/null | sed -n 's/.*spaceman\/omap\/reaper: [^/]*\/ *\(0x[0-9a-f]*\).*/\1/p')
 t "zero its container object map" dd if=/dev/zero of=torn.raw bs=4096 seek=$((omap)) count=1 conv=notrunc
 t "a torn image still reads" same torn.raw /hello.txt src/hello.txt
 t "info reports the lost object map" has "object map lost" torn.raw info
 t "volumes lists the recovered volume" has Torn torn.raw volumes
 f "a torn image cannot be written" A torn.raw mkdir /x
-rm -f torn.raw
+t "a torn volume exports" A torn.raw -V Torn volume export torn-vol.raw --format raw
+t "the export verifies" verify torn-vol.raw
+t "and reads back" same torn-vol.raw /hello.txt src/hello.txt
+f "the export has its object map" has "object map lost" torn-vol.raw info
+f "and no sibling volume" has Other torn-vol.raw volumes
+rm -f torn.raw torn-vol.raw
 
 echo "# errors"
 f "a missing image fails" A missing.raw ls /

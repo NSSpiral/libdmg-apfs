@@ -27,6 +27,9 @@ typedef struct {
 typedef struct {
 	apfs_nx_t* nx;
 	int verbose;
+	int quiet;
+	int vol_failed;
+	uint64_t vol_charged;         /* blocks owned by the last volume checked */
 	uint64_t problems;
 	uint64_t nblocks;
 	uint8_t* used;                /* blocks reachable from the checkpoint */
@@ -42,8 +45,8 @@ static void problem(vctx_t* c, const char* fmt, ...) {
 	char msg[512];
 	va_list ap;
 
-	if(++c->problems > MAX_REPORTS) {
-		if(c->problems == MAX_REPORTS + 1)
+	if(++c->problems > MAX_REPORTS || c->quiet) {
+		if(c->problems == MAX_REPORTS + 1 && !c->quiet)
 			APFS_ERR("too many problems, the rest are not listed");
 		return;
 	}
@@ -864,8 +867,11 @@ static void check_volume(vctx_t* c, int index) {
 	ret = apfs_vol_open(nx, index, &vol);
 	if(ret < 0) {
 		problem(c, "cannot open the volume: %s", apfs_strerror(ret));
+		c->vol_failed = 1;
 		return;
 	}
+	if(nx->omap_lost)
+		mark(c, vol->paddr, 1, "volume superblock", 0);
 	vsb = vol->sb;
 	memcpy(name, vsb->apfs_volname, APFS_VOLNAME_LEN);
 	name[APFS_VOLNAME_LEN] = 0;
@@ -980,6 +986,7 @@ static void check_volume(vctx_t* c, int index) {
 	progress(c, "  file-system records");
 	check_fs(c, vol, &pexts, (int)nsnaps);
 
+	c->vol_charged = c->charged;
 	if(c->charged != LE64(vsb->apfs_fs_alloc_count))
 		problem(c, "the volume counts %llu allocated blocks but uses %llu", (unsigned long long)LE64(vsb->apfs_fs_alloc_count),
 			(unsigned long long)c->charged);
@@ -1097,7 +1104,8 @@ static void check_spaceman(vctx_t* c, int allow_orphans) {
 			(unsigned long long)LE64(p->sm_dev[SD_MAIN].sm_free_count), (unsigned long long)free_blocks);
 }
 
-static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, uint8_t** used_out, uint8_t** pending_out) {
+static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, int only, uint8_t** used_out, uint8_t** pending_out,
+		uint64_t* charged_out) {
 	nx_superblock_t* sb = nx->sb;
 	vctx_t c;
 	apfs_omap_rec_t* om = NULL;
@@ -1107,6 +1115,7 @@ static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, uint8_t
 	memset(&c, 0, sizeof(c));
 	c.nx = nx;
 	c.verbose = verbose;
+	c.quiet = only >= 0;
 	c.nblocks = LE64(sb->nx_block_count);
 	c.used = (uint8_t*)apfs_calloc((size_t)(c.nblocks / 8 + 1), 1);
 	c.pending = (uint8_t*)apfs_calloc((size_t)(c.nblocks / 8 + 1), 1);
@@ -1146,11 +1155,15 @@ static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, uint8_t
 	if(LE64(sb->nx_mkb_locker.pr_block_count))
 		mark(&c, LE64(sb->nx_mkb_locker.pr_start_paddr), LE64(sb->nx_mkb_locker.pr_block_count), "media keybag", 0);
 
-	mark(&c, nx->omap.paddr, 1, "container object map", 0);
-	check_object(&c, nx->omap.paddr, nx->omap.paddr, 0, "container object map");
-	check_tree(&c, &nx->omap.tree, "container object map tree", 0, 1);
-	if(apfs_omap_list(&nx->omap, &om, &nom) < 0)
-		problem(&c, "cannot read the container object map");
+	if(nx->omap_lost) {
+		problem(&c, "the container object map is unreadable");
+	} else {
+		mark(&c, nx->omap.paddr, 1, "container object map", 0);
+		check_object(&c, nx->omap.paddr, nx->omap.paddr, 0, "container object map");
+		check_tree(&c, &nx->omap.tree, "container object map tree", 0, 1);
+		if(apfs_omap_list(&nx->omap, &om, &nom) < 0)
+			problem(&c, "cannot read the container object map");
+	}
 	for(i = 0; i < nom; i++) {
 		int used = 0;
 		for(v = 0; v < NX_MAX_FILE_SYSTEMS; v++)
@@ -1166,7 +1179,7 @@ static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, uint8_t
 	free(om);
 
 	for(v = 0; v < NX_MAX_FILE_SYSTEMS; v++)
-		if(sb->nx_fs_oid[v])
+		if(sb->nx_fs_oid[v] && (only < 0 || v == only))
 			check_volume(&c, v);
 
 	progress(&c, "Checking the space manager");
@@ -1181,13 +1194,17 @@ static int scan_container(apfs_nx_t* nx, int verbose, int allow_orphans, uint8_t
 	else
 		free(c.pending);
 	free(c.seen);
+	if(charged_out)
+		*charged_out = c.vol_charged;
+	if(only >= 0)
+		return c.vol_failed ? APFS_ECORRUPT : APFS_OK;
 	if(c.problems)
 		APFS_ERR("%llu problem%s found", (unsigned long long)c.problems, c.problems == 1 ? "" : "s");
 	return c.problems ? APFS_ECORRUPT : APFS_OK;
 }
 
 int apfs_verify(apfs_nx_t* nx, int verbose) {
-	return scan_container(nx, verbose, 0, NULL, NULL);
+	return scan_container(nx, verbose, 0, -1, NULL, NULL, NULL);
 }
 
 int apfs_reachable_blocks(apfs_nx_t* nx, uint8_t** used, uint8_t** pending) {
@@ -1195,5 +1212,12 @@ int apfs_reachable_blocks(apfs_nx_t* nx, uint8_t** used, uint8_t** pending) {
 		return APFS_EINVAL;
 	*used = NULL;
 	*pending = NULL;
-	return scan_container(nx, 0, 1, used, pending);
+	return scan_container(nx, 0, 1, -1, used, pending, NULL);
+}
+
+int apfs_vol_reachable_blocks(apfs_nx_t* nx, int index, uint8_t** used, uint64_t* charged) {
+	if(!nx || !used || index < 0 || index >= NX_MAX_FILE_SYSTEMS)
+		return APFS_EINVAL;
+	*used = NULL;
+	return scan_container(nx, 0, 1, index, used, NULL, charged);
 }

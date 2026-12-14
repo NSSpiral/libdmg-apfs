@@ -577,3 +577,71 @@ int apfs_sm_flush(apfs_nx_t* nx) {
 	}
 	return APFS_OK;
 }
+
+static void fq_drop_children(apfs_nx_t* nx, oid_t oid, int root, int depth) {
+	apfs_eph_t* e = apfs_nx_eph(nx, oid);
+	uint8_t* d;
+	oid_t* kids;
+	uint32_t bs, nkeys, i, n = 0, vend;
+	uint16_t toc_off, toc_len;
+	if(!e || depth > 8 || (apfs_get16(e->data + 32) & BTNODE_LEAF))
+		return;
+	d = e->data;
+	bs = e->size;
+	nkeys = apfs_get32(d + 36);
+	toc_off = apfs_get16(d + 40);
+	toc_len = apfs_get16(d + 42);
+	vend = bs - (root ? 40 : 0);
+	kids = (oid_t*)apfs_calloc(nkeys ? nkeys : 1, sizeof(oid_t));
+	for(i = 0; i < nkeys && (i + 1) * 4U <= toc_len; i++) {
+		uint16_t voff = apfs_get16(d + 56 + toc_off + i * 4 + 2);
+		if(voff >= 8 && voff <= vend)
+			kids[n++] = apfs_get64(d + vend - voff);
+	}
+	for(i = 0; i < n; i++) {
+		if(kids[i] == oid)
+			continue;
+		fq_drop_children(nx, kids[i], 0, depth + 1);
+		apfs_nx_eph_remove(nx, kids[i]);
+	}
+	free(kids);
+}
+
+int apfs_sm_drop_free_queues(apfs_nx_t* nx) {
+	spaceman_phys_t* p;
+	int q;
+	if(!sm_eph(nx))
+		return APFS_ECORRUPT;
+	for(q = SFQ_MAIN; q < SFQ_COUNT; q++) {
+		apfs_eph_t* e;
+		uint8_t* d;
+		uint32_t bs;
+		uint16_t toc;
+		p = SM_PHYS(nx);
+		e = apfs_nx_eph(nx, LE64(p->sm_fq[q].sfq_tree_oid));
+		if(!e)
+			continue;
+		fq_drop_children(nx, e->oid, 1, 0);
+		p = SM_PHYS(nx);
+		e = apfs_nx_eph(nx, LE64(p->sm_fq[q].sfq_tree_oid));
+		d = e->data;
+		bs = e->size;
+		toc = apfs_get16(d + 42);
+		apfs_put16(d + 32, (uint16_t)(apfs_get16(d + 32) | BTNODE_LEAF));
+		apfs_put16(d + 34, 0);
+		apfs_put32(d + 36, 0);
+		apfs_put16(d + 44, 0);
+		apfs_put16(d + 46, (uint16_t)(bs - 56 - toc - 40));
+		apfs_put16(d + 48, BTOFF_INVALID);
+		apfs_put16(d + 50, 0);
+		apfs_put16(d + 52, BTOFF_INVALID);
+		apfs_put16(d + 54, 0);
+		memset(d + 56 + toc, 0, bs - 56 - toc - 40);
+		apfs_put64(d + bs - 40 + 24, 0);
+		apfs_put64(d + bs - 40 + 32, 1);
+		p->sm_fq[q].sfq_count = 0;
+		p->sm_fq[q].sfq_oldest_xid = 0;
+	}
+	nx->dirty = 1;
+	return APFS_OK;
+}
