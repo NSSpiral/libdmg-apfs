@@ -1,0 +1,114 @@
+name: Compile libdmg-apfs
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        arch:
+          - runner: ubuntu-22.04
+            name: x86_64
+          - runner: ubuntu-22.04-arm
+            name: aarch64
+
+    name: linux-${{ matrix.arch.name }}
+    runs-on: ${{ matrix.arch.runner }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config zlib1g-dev libjson-c-dev
+
+      - name: Compile
+        run: |
+          make LDFLAGS=-static
+          mkdir bin
+          mv build/apfs-tool build/dmg bin/
+
+      - name: Zip libdmg-apfs
+        run: zip -r libdmg-apfs_linux-${{ matrix.arch.name }}.zip bin/
+
+      - name: Update latest release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest -R ${{ github.repository }} >/dev/null 2>&1 ||
+            gh release create latest --title "Latest" --notes "" -R ${{ github.repository }} ||
+            gh release view latest -R ${{ github.repository }} >/dev/null
+
+          gh release upload latest \
+            libdmg-apfs_linux-${{ matrix.arch.name }}.zip \
+            --clobber -R ${{ github.repository }}
+
+          gh release edit latest \
+            --title "Latest" \
+            --target ${{ github.sha }} -R ${{ github.repository }}
+
+  macos:
+    name: macos
+    runs-on: ubuntu-24.04
+    env:
+      SDK_URL: https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz
+      SDK_SHA256: cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4
+      JSONC_URL: https://s3.amazonaws.com/json-c_releases/releases/json-c-0.18.tar.gz
+      JSONC_SHA256: 876ab046479166b869afc6896d288183bbc0e5843f141200c677b3e8dfb11724
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm cmake pkg-config
+
+      - name: Fetch macOS SDK and json-c
+        run: |
+          curl -fsSL -o sdk.tar.xz "$SDK_URL"
+          echo "$SDK_SHA256  sdk.tar.xz" | sha256sum -c -
+          tar -xf sdk.tar.xz
+          curl -fsSL -o json-c.tar.gz "$JSONC_URL"
+          echo "$JSONC_SHA256  json-c.tar.gz" | sha256sum -c -
+          mkdir json-c && tar -xf json-c.tar.gz -C json-c --strip-components=1
+
+      - name: Cross-compile
+        run: |
+          llvm=$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)
+          for target in x86_64-apple-macos10.11 arm64-apple-macos11.0; do
+            arch=${target%%-*}
+            cmake -S json-c -B json-c-build-$arch -DCMAKE_SYSTEM_NAME=Darwin \
+              -DCMAKE_OSX_SYSROOT=$PWD/MacOSX11.3.sdk -DCMAKE_C_COMPILER=$llvm/clang \
+              -DCMAKE_C_COMPILER_TARGET=$target -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
+              -DCMAKE_AR=$llvm/llvm-ar -DCMAKE_RANLIB=$llvm/llvm-ranlib \
+              -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_APPS=OFF -DDISABLE_EXTRA_LIBS=ON \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$PWD/json-c-$arch
+            cmake --build json-c-build-$arch -j4
+            cmake --install json-c-build-$arch
+            CC="$llvm/clang -target $target -isysroot $PWD/MacOSX11.3.sdk -fuse-ld=lld"
+            PKG_CONFIG_LIBDIR=$PWD/json-c-$arch/lib/pkgconfig make -B CC="$CC" AR=$llvm/llvm-ar
+            mv build/apfs-tool apfs-tool.$arch
+            mv build/dmg dmg.$arch
+          done
+          mkdir bin
+          $llvm/llvm-lipo -create apfs-tool.x86_64 apfs-tool.arm64 -output bin/apfs-tool
+          $llvm/llvm-lipo -create dmg.x86_64 dmg.arm64 -output bin/dmg
+
+      - name: Zip libdmg-apfs
+        run: zip -r libdmg-apfs_macos.zip bin/
+
+      - name: Update latest release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest -R ${{ github.repository }} >/dev/null 2>&1 ||
+            gh release create latest --title "Latest" --notes "" -R ${{ github.repository }} ||
+            gh release view latest -R ${{ github.repository }} >/dev/null
+
+          gh release upload latest \
+            libdmg-apfs_macos.zip \
+            --clobber -R ${{ github.repository }}
