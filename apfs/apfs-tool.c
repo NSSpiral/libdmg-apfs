@@ -1100,7 +1100,7 @@ static void usage(const char* prog) {
 	printf("hfsplus-compatible commands:\n");
 	printf("  ls [-R] [-i] [path]                      list a directory, or describe a file\n");
 	printf("  cat <path>                               write a file to standard output\n");
-	printf("  extract <path> <dest>                    copy a file out of the image\n");
+	printf("  extract <path> <dest>                    copy a file out of the image (a symlink as a symlink)\n");
 	printf("  extractall [-X] [path] [dest]            copy a directory tree out of the image\n");
 	printf("  mv <src> <dst>                           move or rename\n");
 	printf("  symlink <path> <target>                  create a symbolic link at <path>\n");

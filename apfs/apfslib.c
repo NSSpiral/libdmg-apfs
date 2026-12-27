@@ -351,7 +351,14 @@ int apfslib_cat(apfs_vol_t* vol, const char* path, FILE* out) {
 
 	ret = apfs_lookup(vol, path, 1, &ino, NULL, NULL);
 	if(ret < 0) {
-		report("cannot access", path, ret);
+		char* target;
+		if(ret == APFS_ENOENT && apfs_lookup(vol, path, 0, &ino, NULL, NULL) == APFS_OK &&
+		   apfs_readlink(vol, ino, &target) == APFS_OK) {
+			APFS_ERR("%s: dangling symlink -> %s", path, target);
+			free(target);
+		} else {
+			report("cannot access", path, ret);
+		}
 		return ret;
 	}
 	ret = apfs_inode_read(vol, ino, &inode);
@@ -375,7 +382,7 @@ int apfslib_extract(apfs_vol_t* vol, const char* path, const char* dest) {
 	apfs_inode_t inode;
 	int ret;
 
-	ret = apfs_lookup(vol, path, 1, &ino, NULL, NULL);
+	ret = apfs_lookup(vol, path, 0, &ino, NULL, NULL);
 	if(ret < 0) {
 		report("cannot access", path, ret);
 		return ret;
@@ -383,6 +390,21 @@ int apfslib_extract(apfs_vol_t* vol, const char* path, const char* dest) {
 	ret = apfs_inode_read(vol, ino, &inode);
 	if(ret < 0)
 		return ret;
+	if((inode.mode & APFS_S_IFMT) == APFS_S_IFLNK) {
+		char* target;
+		apfs_inode_release(&inode);
+		ret = apfs_readlink(vol, ino, &target);
+		if(ret < 0) {
+			report("cannot read link", path, ret);
+			return ret;
+		}
+		plat_remove(dest);
+		ret = plat_symlink(target, dest) < 0 ? APFS_EIO : APFS_OK;
+		if(ret < 0)
+			APFS_ERR("cannot create symbolic link %s -> %s", dest, target);
+		free(target);
+		return ret;
+	}
 	if((inode.mode & APFS_S_IFMT) != APFS_S_IFREG) {
 		apfs_inode_release(&inode);
 		APFS_ERR("%s: not a file", path);
