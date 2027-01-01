@@ -1,0 +1,4 @@
+Source: https://github.com/eafer/libzbitmap/tree/2fcb0809f5879697c6f97df8058e9f7b1df96e0d
+MIT; Corellium LLC, 2022. See LICENSE. This vendored subset contains
+only the decompression portion (through zbm_decompress); compression API and
+implementation omitted. Used for ordinary LZBITMAP buffers, not access control.

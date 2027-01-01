@@ -12,6 +12,7 @@
 #include <zlib.h>
 
 #include "apfs/apfs.h"
+#include "apfs/lzbitmap_decode.h"
 #include "lzfse.h"
 #include "lzfse_internal.h"
 #include "lzvn_decode_base.h"
@@ -119,6 +120,8 @@ static size_t decode_block(uint32_t type, uint8_t* dst, size_t dst_size, const u
 				return (size_t)-1;
 			memcpy(dst, src + 1, src_size - 1);
 			return src_size - 1;
+		case DECMPFS_TYPE_LZBITMAP_RSRC:
+			return apfs_lzbitmap_decode(dst, dst_size, src, src_size);
 		case DECMPFS_TYPE_LZFSE_XATTR:
 		case DECMPFS_TYPE_LZFSE_RSRC:
 			if(src[0] == 0xff) {
@@ -258,7 +261,8 @@ static int decmpfs_open(apfs_vol_t* vol, const apfs_inode_t* inode, decmpfs_t* d
 		case DECMPFS_TYPE_ZLIB_RSRC:
 		case DECMPFS_TYPE_LZVN_RSRC:
 		case DECMPFS_TYPE_PLAIN_RSRC:
-		case DECMPFS_TYPE_LZFSE_RSRC: {
+		case DECMPFS_TYPE_LZFSE_RSRC:
+		case DECMPFS_TYPE_LZBITMAP_RSRC: {
 			uint16_t flags, xlen;
 			uint8_t* x;
 			ret = apfs_xattr_raw(vol, inode->ino, RESOURCEFORK_EA_NAME, &flags, &x, &xlen);
@@ -304,7 +308,7 @@ static int rsrc_read(apfs_vol_t* vol, decmpfs_t* d, uint64_t off, void* buf, siz
 
 /* Locates the compressed bytes of chunk i in the resource fork */
 static int rsrc_chunk(apfs_vol_t* vol, decmpfs_t* d, uint64_t i, uint64_t* off, uint32_t* len) {
-	uint64_t nchunks = (d->size + CHUNK - 1) / CHUNK;
+	uint64_t nchunks = d->size / CHUNK + (d->size % CHUNK != 0);
 	uint8_t buf[8];
 	int ret;
 
@@ -332,9 +336,14 @@ static int rsrc_chunk(apfs_vol_t* vol, decmpfs_t* d, uint64_t i, uint64_t* off, 
 		return APFS_OK;
 	} else {
 		/* table of nchunks + 1 little-endian offsets */
+		if(d->type == DECMPFS_TYPE_LZBITMAP_RSRC &&
+				(nchunks > UINT32_MAX / 4u - 1u || (nchunks + 1) * 4 > d->rsrc_size))
+			return APFS_ECORRUPT;
 		ret = rsrc_read(vol, d, i * 4, buf, 8);
 		if(ret < 0)
 			return ret;
+		if(d->type == DECMPFS_TYPE_LZBITMAP_RSRC)
+			return apfs_lzbitmap_span(nchunks, i, d->rsrc_size, buf, off, len) == 0 ? APFS_OK : APFS_ECORRUPT;
 		*off = apfs_get32(buf);
 		if(apfs_get32(buf + 4) < *off)
 			return APFS_ECORRUPT;
@@ -366,8 +375,10 @@ int apfs_decmpfs_read(apfs_vol_t* vol, const apfs_inode_t* inode, uint64_t off, 
 
 	*got = 0;
 	ret = decmpfs_open(vol, inode, &d);
-	if(ret < 0)
+	if(ret < 0) {
+		decmpfs_release(&d);
 		return ret;
+	}
 	if(off >= d.size) {
 		decmpfs_release(&d);
 		return APFS_OK;
@@ -376,7 +387,8 @@ int apfs_decmpfs_read(apfs_vol_t* vol, const apfs_inode_t* inode, uint64_t off, 
 		len = (size_t)(d.size - off);
 
 	if(d.rsrc_size == 0 && !d.rsrc_embedded && d.type != DECMPFS_TYPE_ZLIB_RSRC && d.type != DECMPFS_TYPE_LZVN_RSRC &&
-			d.type != DECMPFS_TYPE_PLAIN_RSRC && d.type != DECMPFS_TYPE_LZFSE_RSRC) {
+			d.type != DECMPFS_TYPE_PLAIN_RSRC && d.type != DECMPFS_TYPE_LZFSE_RSRC &&
+			d.type != DECMPFS_TYPE_LZBITMAP_RSRC) {
 		/* the whole file is in the attribute */
 		uint8_t* all = (uint8_t*)apfs_malloc((size_t)d.size + 1);
 		size_t n = decode_block(d.type, all, (size_t)d.size, d.inline_data, d.inline_len);
@@ -411,7 +423,7 @@ int apfs_decmpfs_read(apfs_vol_t* vol, const apfs_inode_t* inode, uint64_t off, 
 				ret = rsrc_read(vol, &d, coff, comp, clen);
 			if(ret < 0)
 				break;
-			n = decode_block(d.type, chunk, CHUNK, comp, clen);
+			n = decode_block(d.type, chunk, d.type == DECMPFS_TYPE_LZBITMAP_RSRC ? expect : CHUNK, comp, clen);
 			if(n != expect) {
 				APFS_ERR("cannot decompress chunk %llu of inode %llu", (unsigned long long)ci, (unsigned long long)inode->ino);
 				ret = APFS_ECORRUPT;

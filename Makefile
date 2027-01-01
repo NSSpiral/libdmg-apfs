@@ -20,7 +20,7 @@ TARGET_WIN := $(if $(findstring mingw,$(CC)),1,$(if $(findstring MINGW,$(UNAME_S
 
 CFLAGS ?= -O2 -g
 override CFLAGS += -std=c99 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-	-Iincludes -Ithird_party/lzfse \
+	-Iincludes -Ithird_party/lzfse -Ithird_party/libzbitmap \
 	-D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -D_POSIX_C_SOURCE=200809L \
 	-D_DEFAULT_SOURCE -D_DARWIN_C_SOURCE
 LDLIBS += -lz
@@ -43,12 +43,12 @@ COMMON_SRC := common/abstractfile.c
 
 APFS_SRC := apfs/util.c apfs/unicode.c apfs/btree.c apfs/omap.c apfs/spaceman.c \
 	apfs/container.c apfs/volume.c apfs/fs.c apfs/extents.c apfs/rawfile.c \
-	apfs/image.c apfs/debug.c apfs/snapshot.c apfs/compress.c apfs/file.c \
+	apfs/image.c apfs/debug.c apfs/snapshot.c apfs/compress.c apfs/lzbitmap_decode.c apfs/file.c \
 	apfs/mkfs.c apfs/platform.c apfs/apfslib.c apfs/tar.c apfs/udif.c \
 	apfs/resize.c apfs/fit.c apfs/seal.c apfs/verify.c apfs/trustcache.c apfs/mtree.c \
 	apfs/crypto.c apfs/encrypted.c apfs/manifest.c apfs/volume-export.c apfs/v1.c
 
-LIB_SRC := $(COMMON_SRC) $(APFS_SRC) $(LZFSE_SRC)
+LIB_SRC := $(COMMON_SRC) $(APFS_SRC) $(LZFSE_SRC) third_party/libzbitmap/libzbitmap.c
 LIB_OBJ := $(LIB_SRC:%.c=$(BUILD)/obj/%.o)
 LIB := $(BUILD)/libapfs.a
 
@@ -95,6 +95,19 @@ endif
 install: all
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 755 $(TOOL) $(DMG) $(DESTDIR)$(PREFIX)/bin/
+
+# Standalone ordinary type-14 read tests: no image, mount or native manifest.
+.PHONY: test-ordinary-type14
+$(BUILD)/ordinary_type14_read.inc: apfs/compress.c tests/generate-ordinary-type14.py
+	@mkdir -p $(dir $@)
+	python3 tests/generate-ordinary-type14.py $< > $@.tmp
+	mv $@.tmp $@
+
+$(BUILD)/ordinary-type14-fixtures$(EXE): tests/ordinary-type14-fixtures.c $(BUILD)/ordinary_type14_read.inc apfs/lzbitmap_decode.c includes/apfs/lzbitmap_decode.h third_party/libzbitmap/libzbitmap.c third_party/libzbitmap/libzbitmap.h
+	$(CC) $(CFLAGS) -I$(BUILD) tests/ordinary-type14-fixtures.c apfs/lzbitmap_decode.c third_party/libzbitmap/libzbitmap.c -o $@
+
+test-ordinary-type14: $(BUILD)/ordinary-type14-fixtures$(EXE)
+	$(BUILD)/ordinary-type14-fixtures$(EXE)
 
 clean:
 	rm -rf $(BUILD)
